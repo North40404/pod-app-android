@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 网盘入口壳（1.0 仅入口；文件浏览/上传/分享 1.1 提供） -->
+    <string name="drive_title">网盘</string>
+    <string name="drive_icon_description">网盘</string>
+    <string name="drive_empty_title">网盘文件将在 1.1 提供</string>
+    <string name="drive_empty_hint">1.0 仅保留账号网盘入口；文件浏览、上传、分享与保存到网盘将在后续版本提供。</string>
+    <string name="drive_roadmap_title">后续版本</string>
+    <string name="drive_roadmap_items">文件浏览 · 上传 · 分享（1.1）</string>
+</resources>

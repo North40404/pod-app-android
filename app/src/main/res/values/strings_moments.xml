@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 页面标题与操作 -->
+    <string name="moments_title">动态</string>
+    <string name="moments_action_refresh">刷新</string>
+    <string name="moments_action_publish">发布动态</string>
+    <string name="moments_action_load_more">加载更多</string>
+    <string name="moments_action_edit">编辑</string>
+    <string name="moments_action_delete">删除</string>
+    <string name="moments_action_deleting">删除中…</string>
+    <string name="moments_action_save">保存</string>
+    <string name="moments_action_saving">保存中…</string>
+    <string name="moments_action_cancel">取消</string>
+    <string name="moments_action_retry">重试</string>
+    <string name="moments_action_dismiss">知道了</string>
+
+    <!-- 加载态与空态 -->
+    <string name="moments_loading">正在加载动态…</string>
+    <string name="moments_empty_title">还没有动态</string>
+    <string name="moments_empty_description">动态只保存在本机，1.0 不联网、不传图；发布一条记录此刻的想法吧。</string>
+
+    <!-- 动态卡片 -->
+    <string name="moments_author_unnamed">未命名</string>
+    <string name="moments_avatar_fallback">动</string>
+    <string name="moments_author_kind_account">我</string>
+    <string name="moments_author_kind_agent">Agent</string>
+
+    <!-- 发布/编辑弹窗 -->
+    <string name="moments_editor_title_create">发布动态</string>
+    <string name="moments_editor_title_edit">编辑动态</string>
+    <string name="moments_editor_text_label">正文（纯文本）</string>
+    <string name="moments_editor_text_counter">%1$d/%2$d</string>
+
+    <!-- 正文本地校验 -->
+    <string name="moments_validation_text_empty">正文不能为空</string>
+    <string name="moments_validation_text_too_long">正文最多 %1$d 个字符</string>
+
+    <!-- 删除确认弹窗 -->
+    <string name="moments_delete_title">删除动态？</string>
+    <string name="moments_delete_description">将删除以下动态，删除后不可恢复：</string>
+
+    <!-- 错误映射（按 CoreFailure.code / TransportKind 分支） -->
+    <string name="moments_error_auth_required">登录状态已失效，请重新登录</string>
+    <string name="moments_error_not_ready">服务尚未就绪，请稍后重试</string>
+    <string name="moments_error_backpressure">服务繁忙，请稍后重试</string>
+    <string name="moments_error_version_mismatch">客户端与服务器协议版本不一致，请升级应用后重试</string>
+    <string name="moments_error_internal">内部错误，请稍后重试</string>
+    <string name="moments_error_local">本地数据异常，请重启应用后重试</string>
+    <string name="moments_error_network">网络连接失败，请检查网络后重试</string>
+    <string name="moments_error_timeout">网络请求超时，请稍后重试</string>
+    <string name="moments_error_http">服务器响应异常，请稍后重试</string>
+    <string name="moments_error_sse">实时连接中断，请稍后重试</string>
+    <string name="moments_error_decode">服务器返回数据异常，请升级应用后重试</string>
+    <string name="moments_error_text_too_long">正文超过 %1$d 个字符上限</string>
+    <string name="moments_error_invalid_request">正文不合法，请检查后重试</string>
+    <string name="moments_error_invalid_cursor">分页游标已失效，请刷新后重试</string>
+    <string name="moments_error_not_found">该动态不存在或已被删除</string>
+    <string name="moments_error_agent_not_found">发布者 agent 不存在或已被删除</string>
+    <string name="moments_error_rate_limited">操作过于频繁，请稍后重试</string>
+    <string name="moments_error_unavailable">服务暂不可用，请稍后重试</string>
+    <string name="moments_error_unknown">操作失败，请稍后重试（%1$s）</string>
+    <string name="moments_error_cancelled">操作已取消</string>
+</resources>

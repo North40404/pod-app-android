@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Pod系统：本地合成的普通只读会话（不写入服务端 conversations/messages，不置顶） -->
+    <string name="pod_system_title">Pod系统</string>
+    <string name="pod_system_subtitle">官方系统通知 · 只读</string>
+    <string name="pod_system_sender">Pod系统</string>
+    <string name="pod_system_empty_title">暂无系统通知</string>
+    <string name="pod_system_empty_hint">新设备请求与处理结果会显示在这里</string>
+    <string name="pod_system_readonly_footer">只读 · 系统通知不能回复</string>
+    <string name="pod_system_loading">正在同步待批准请求…</string>
+
+    <!-- 操作 -->
+    <string name="pod_system_action_back">返回</string>
+    <string name="pod_system_action_dismiss">知道了</string>
+    <string name="pod_system_action_cancel">取消</string>
+    <string name="pod_system_action_reject">拒绝</string>
+    <string name="pod_system_action_rejecting">拒绝中…</string>
+    <string name="pod_system_action_approve">批准</string>
+    <string name="pod_system_action_approving">批准中…</string>
+    <string name="pod_system_action_more">更多操作</string>
+    <string name="pod_system_action_clear_history">清空记录</string>
+
+    <!-- 状态（pending 到期由客户端派生为 expired） -->
+    <string name="pod_system_state_pending">待批准</string>
+    <string name="pod_system_state_approved">已批准</string>
+    <string name="pod_system_state_rejected">已拒绝</string>
+    <string name="pod_system_state_expired">已过期</string>
+    <string name="pod_system_state_invalidated">已作废</string>
+    <string name="pod_system_state_ended">已结束</string>
+    <string name="pod_system_state_unknown">未知状态</string>
+    <string name="pod_system_state_updated_at">%1$s · %2$s</string>
+
+    <!-- 设备请求字段 -->
+    <string name="pod_system_field_platform">平台</string>
+    <string name="pod_system_field_roles">角色</string>
+    <string name="pod_system_field_device_id">设备 ID</string>
+    <string name="pod_system_field_expires_at">有效期至</string>
+    <string name="pod_system_roles_empty">未声明</string>
+    <string name="pod_system_roles_separator">、</string>
+    <string name="pod_system_platform_unknown">未知平台</string>
+    <string name="pod_system_platform_windows">Windows</string>
+    <string name="pod_system_platform_android">Android</string>
+    <string name="pod_system_platform_ios">iOS</string>
+    <string name="pod_system_platform_macos">macOS</string>
+    <string name="pod_system_platform_linux">Linux</string>
+    <string name="pod_system_unknown_device">未命名设备</string>
+    <string name="pod_system_value_missing">—</string>
+
+    <!-- 指纹核对：显示完整指纹；公钥本地重算不一致时禁止批准 -->
+    <string name="pod_system_fingerprint_local">指纹（本机重算）</string>
+    <string name="pod_system_fingerprint_server">指纹（服务端）</string>
+    <string name="pod_system_fingerprint_server_value">服务端指纹：%1$s</string>
+    <string name="pod_system_fingerprint_verified">已用设备公钥在本机重算并核对一致</string>
+    <string name="pod_system_fingerprint_mismatch">指纹校验失败：本机重算指纹与服务端指纹不一致，已禁止批准。请拒绝该请求并检查网络或服务器。</string>
+    <string name="pod_system_fingerprint_unavailable">缺少设备公钥，无法在本机重算指纹。请逐字符核对上方服务端指纹后再决定是否批准。</string>
+
+    <!-- 批准/拒绝二次确认 -->
+    <string name="pod_system_confirm_approve_title">批准新设备？</string>
+    <string name="pod_system_confirm_approve_message">请再次核对以下完整指纹与设备信息，确认是你正在登录的新设备：%1$s</string>
+    <string name="pod_system_confirm_reject_title">拒绝新设备请求？</string>
+    <string name="pod_system_confirm_reject_message">拒绝后该设备将无法入网：%1$s</string>
+    <string name="pod_system_confirm_security_hint">若指纹或设备信息与待入网设备不一致，请取消并拒绝。</string>
+
+    <!-- 清空记录：普通二次确认（非数字确认）；只清本机非待批准记录，不联网 -->
+    <string name="pod_system_confirm_clear_title">清空记录？</string>
+    <string name="pod_system_confirm_clear_message">将清空 %1$d 条本机记录。只清除已处理、已过期、已作废或已结束的记录，仍待批准的请求会保留；不影响服务端，清空后无法恢复。</string>
+
+    <!-- 操作结果提示 -->
+    <string name="pod_system_notice_approved">已批准新设备：%1$s</string>
+    <string name="pod_system_notice_rejected">已拒绝新设备：%1$s</string>
+    <string name="pod_system_notice_stale">该设备请求已被处理或已失效，已同步最新状态。</string>
+    <string name="pod_system_notice_expired">该设备请求已过期，无法再批准或拒绝。</string>
+    <string name="pod_system_notice_history_cleared">已清空 %1$d 条本机记录，待批准请求已保留。</string>
+
+    <!-- 本地通知：复用既有渠道/tag/深链 extra（conversationId = pod_system），标题固定「Pod系统」 -->
+    <string name="notification_pod_system_title">Pod系统</string>
+    <string name="notification_pod_system_request_body">有新设备请求待批准，请核对指纹</string>
+</resources>

@@ -1,0 +1,42 @@
+# Gradle / Android
+.gradle/
+**/build/
+local.properties
+captures/
+.cxx/
+.externalNativeBuild/
+.kotlin/
+.android/
+
+# IDE
+.idea/
+*.iml
+
+# Rust
+rust/target/
+
+# UniFFI 生成物 / 原生库
+app/src/main/jniLibs/
+app/src/main/java/com/pod/core/
+app/src/main/kotlin/com/pod/core/
+
+# 本地密钥/配置（禁止提交真实密钥）
+*.jks
+*.keystore
+keystore.properties
+
+# 本地产物
+builds/
+*.apk
+*.aab
+*.log
+*.hprof
+
+# repository-level
+**/target/
+*.log
+.env
+POD_RELEASE_*
+
+# build release artifacts (not tracked)
+/release/

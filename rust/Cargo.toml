@@ -1,0 +1,22 @@
+[package]
+name = "uniffi-bindgen-android"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Pod App Android：UniFFI 绑定生成器（只调 uniffi CLI；业务全在 pod-core 的 ffi feature）"
+
+# 本 crate 是**独立**的绑定生成工具，不加入 project-dev 的 Rust workspace
+# （workspace 只聚合 pod-core / pod-app-win / pod-math；生成器不参与 pod-core 构建）。
+# 空 `[workspace]` 用于声明独立 workspace，否则 cargo 会把它误判为 project-dev workspace 的成员。
+[workspace]
+exclude = ["core"]
+
+# 绑定生成器入口：等价 app-services 的 embedded-uniffi-bindgen（android/05 §4.3）。
+[[bin]]
+name = "uniffi-bindgen-android"
+path = "src/main.rs"
+
+[dependencies]
+# 与 pod-core 的 `uniffi` 运行期**严格同版本**（android/05 §4.2/§4.5：生成器与运行期不一致
+# 会出现链接失败 / checksum 不匹配）。升级时与 project-dev/pod-core/Cargo.toml 同批修改。
+uniffi = { version = "=0.33.0", features = ["cli"] }

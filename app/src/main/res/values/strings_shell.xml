@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 启动与根门禁 -->
+    <string name="shell_starting">正在启动 Pod…</string>
+    <string name="shell_start_failed_title">客户端启动失败</string>
+    <string name="shell_start_failed_detail">客户端启动失败（%1$s），请重试。</string>
+    <string name="shell_retry">重试</string>
+    <string name="shell_auto_login_failed">自动登录失败：%1$s</string>
+    <string name="shell_got_it">知道了</string>
+    <!-- 根级一次性提示：原因来自 CoreEvent.AuthRequired(reason) 的 authMessage 映射 -->
+    <string name="shell_auth_notice">登录状态已失效：%1$s</string>
+    <!-- 切换服务器成功并回到登录页后的一次性提示（EX-3） -->
+    <string name="shell_server_switched_notice">服务器已切换，请重新登录；如需其它账号请先清空本机数据</string>
+
+    <!-- 等待老设备批准 -->
+    <string name="shell_pending_title">等待老设备批准</string>
+    <string name="shell_pending_hint">本机（%1$s）的新设备请求还没有被已有设备批准。请打开已登录的设备，核对下面的指纹并批准。</string>
+    <string name="shell_device_fingerprint">设备指纹</string>
+    <string name="shell_pending_still_waiting">仍在等待老设备批准，请确认后重试。</string>
+    <string name="shell_pending_no_identity">本机已没有可用设备身份，请返回登录页重新认证。</string>
+    <string name="shell_checking">检查中…</string>
+    <string name="shell_recheck">重新检查</string>
+    <string name="shell_back_to_login">返回登录</string>
+</resources>

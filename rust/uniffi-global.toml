@@ -1,0 +1,12 @@
+# UniFFI 0.33 全局 config（`uniffi-bindgen ... --config <本文件>`）。
+#
+# 只做一件事：把导出 crate 的名字映射到 crate root，让生成器找到
+# `pod-core/uniffi.toml`（Kotlin 配置的唯一来源：package_name / cdylib_name / android /
+# omit_checksums）。这样：
+#   - 不依赖执行目录的 `cargo metadata`（本 crate 与 pod-core 不在同一 workspace）；
+#   - 不复制第二份 Kotlin 配置，避免与 pod-core/uniffi.toml 漂移。
+#
+# 路径相对**本文件所在目录**解析（uniffi 0.33 `GlobalConfig::from_file` 语义）。
+# 键名是 UniFFI 元数据里的 crate name（= pod-core 的 [lib].name：pod_core）。
+[crate-roots]
+pod_core = "core"

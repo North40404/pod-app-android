@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="platform_label_unknown">未知平台</string>
+    <string name="platform_label_windows">Windows</string>
+    <string name="platform_label_android">Android</string>
+    <string name="platform_label_ios">iOS</string>
+    <string name="platform_label_macos">macOS</string>
+    <string name="platform_label_linux">Linux</string>
+    <string name="device_name_unknown">未命名设备</string>
+</resources>

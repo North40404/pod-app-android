@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 仅附件缓存目录；不要暴露整个 filesDir（含 identity/profile.db/accounts）。 -->
+    <files-path
+        name="attachments"
+        path="cache/attachments/" />
+</paths>

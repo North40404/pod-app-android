@@ -1,0 +1,166 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 通用：按钮 / 表单标签与提示 -->
+    <string name="auth_back_to_login">返回登录</string>
+    <string name="auth_retry">重试</string>
+    <string name="auth_server_prefix">服务器：%1$s</string>
+    <string name="auth_submitting">处理中…</string>
+    <string name="auth_password_show">显示</string>
+    <string name="auth_password_hide">隐藏</string>
+    <string name="auth_password_label">密码</string>
+    <string name="auth_new_password_label">新密码</string>
+    <string name="auth_password_min_hint">至少 %1$d 位。</string>
+    <string name="auth_account_id_label">账号 ID</string>
+    <!-- M4 设备名规则：认证页的只读设备名框只用极简标签（无 supporting/hint 说明） -->
+    <string name="auth_device_name_label">设备名</string>
+
+    <!-- 登录页 -->
+    <string name="auth_login_title">登录</string>
+    <string name="auth_login_subtitle">填写服务器地址与账号信息；登录成功后进入主界面。若本机还没有设备身份，会自动发起新设备入网，等待老设备批准。</string>
+    <string name="auth_server_url_label">服务器地址</string>
+    <string name="auth_server_url_placeholder">例如：https://pod.example.com</string>
+    <string name="auth_server_url_hint">只在本进程内记住这次输入，不会保存到本机。</string>
+    <string name="auth_account_id_hint">13 位小写字母数字（例如 acc0000000001）。</string>
+    <string name="auth_login_submit">登录</string>
+    <string name="auth_login_register_action">注册新账号</string>
+    <string name="auth_login_recover_action">用恢复种子找回</string>
+
+    <!-- 注册页 -->
+    <string name="auth_register_title">注册新账号</string>
+    <string name="auth_register_subtitle">注册成功后立即登录，并显示一次恢复种子；请务必抄写保存，用于以后找回账号。</string>
+    <string name="auth_nickname_optional_label">昵称（可选）</string>
+    <string name="auth_nickname_hint">不超过 %1$d 个字符，可不填。</string>
+    <string name="auth_invite_code_optional_label">邀请码（可选）</string>
+    <string name="auth_invite_code_hint">如服务器要求注册邀请码，请填写；没有可留空。</string>
+    <string name="auth_register_submit">注册并登录</string>
+
+    <!-- 找回页 -->
+    <string name="auth_recover_title">找回账号</string>
+    <string name="auth_recover_subtitle">用注册时抄写的恢复种子找回账号；成功后旧种子失效，会显示新的恢复种子。</string>
+    <string name="auth_recovery_seed_label">恢复种子</string>
+    <string name="auth_recovery_seed_placeholder">%1$d 位字母数字</string>
+    <string name="auth_recovery_seed_hint">%1$d 位 Crockford base32，不含 I、L、O、U；大小写和空格会自动归一化。</string>
+    <string name="auth_recover_submit">找回并登录</string>
+
+    <!-- 等待老设备批准（登录 DeviceNotRegistered 自动发起新设备入网后进入；无独立填表页） -->
+    <string name="auth_pending_title">等待老设备批准</string>
+    <string name="auth_pending_subtitle">请在你已登录的老设备上打开「设置 → 账号与设备 → 待批准请求」，核对下面的指纹后批准。</string>
+    <string name="auth_fingerprint_label">设备指纹</string>
+    <string name="auth_fingerprint_device_name">设备名：%1$s</string>
+    <string name="auth_pending_completing">老设备已批准，正在完成入网…</string>
+    <string name="auth_pending_waiting_login">等待老设备批准…（点「重新检查」手动刷新）</string>
+    <string name="auth_pending_waiting_polling">等待老设备批准…（每 2 秒自动检查一次）</string>
+    <string name="auth_pending_recheck_action">重新检查是否已批准</string>
+    <string name="auth_pending_cancel_action">取消等待</string>
+    <string name="auth_pending_restart_action">重新发起入网</string>
+    <string name="auth_pending_poll_retrying">网络波动，正在继续等待老设备批准…</string>
+    <string name="auth_pending_terminal_rejected">老设备拒绝了本次入网请求。请核对设备名后重新发起，或联系老设备持有人。</string>
+    <string name="auth_pending_terminal_expired">入网请求已过期。请重新发起新设备入网。</string>
+    <string name="auth_pending_terminal_invalidated">本次等待已取消。可以重新发起新设备入网。</string>
+    <string name="auth_pending_terminal_unknown">入网请求状态异常（%1$s），请返回登录后重试。</string>
+    <!-- EX-4：poll/complete 遇到「请求已结束」错误（404 / 409 already_resolved 且 reason 无法还原）时的终态文案 -->
+    <string name="auth_pending_terminal_not_found">入网请求已失效，请重新发起新设备入网。</string>
+    <string name="auth_pending_terminal_resolved_unknown">入网请求已结束（可能已被拒绝、过期或取消），请重新发起新设备入网。</string>
+
+    <!-- 一次性恢复种子弹窗 -->
+    <string name="auth_seed_dialog_title">保存恢复种子（只显示这一次）</string>
+    <string name="auth_seed_dialog_body">恢复种子只显示这一次，关闭后无法再次查看。请立即抄写到安全的地方，不要截图分享、不要发给任何人；丢失后可能无法找回账号。</string>
+    <string name="auth_seed_copy">复制恢复种子</string>
+    <string name="auth_clipboard_seed_label">恢复种子</string>
+    <string name="auth_seed_confirm_prompt">为防止误触，请输入下面的 %1$d 位数字完成确认：</string>
+    <string name="auth_seed_confirm_label">%1$d 位确认数字</string>
+    <string name="auth_seed_confirm_hint">数字不对会提示重输；这串数字只用于本地确认。</string>
+    <string name="auth_seed_confirm_action">我已抄好，确认</string>
+    <string name="auth_seed_confirm_mismatch">数字不一致，请核对后再确认。</string>
+
+    <!-- 本地校验错误 -->
+    <string name="auth_error_server_url_required">请先填写服务器地址（例如 https://pod.example.com）。</string>
+    <string name="auth_error_server_url_invalid">服务器地址不合法：需以 http:// 或 https:// 开头并包含主机名（例如 https://pod.example.com），不能包含空白、查询参数或 # 片段。</string>
+    <string name="auth_error_account_id_required">请填写账号 ID。</string>
+    <string name="auth_error_account_id_format">账号 ID 应为 13 位小写 Crockford 字符（不含 I、L、O、U），请核对后重试。</string>
+    <string name="auth_error_password_required">请填写密码。</string>
+    <string name="auth_error_password_too_short">密码至少 %1$d 位。</string>
+    <string name="auth_error_password_too_long">密码不能超过 %1$d 个字符。</string>
+    <string name="auth_error_password_invalid_chars">密码不能包含 NUL 空字符，且首尾不能是空白。</string>
+    <string name="auth_error_nickname_too_long">昵称不能超过 %1$d 个字符。</string>
+    <string name="auth_error_recovery_seed_shape">恢复种子应为 %1$d 位字母数字（不含 I、L、O、U），请核对后重试。</string>
+    <string name="auth_error_seed_missing">账号已就绪，但本次没有拿到恢复种子；请尽快在设置中重新生成恢复种子。</string>
+    <string name="auth_error_session_expired">登录会话已失效，请重新登录。</string>
+
+    <!-- 一次性提示 -->
+    <string name="auth_notice_seed_copied">恢复种子已复制到剪贴板。</string>
+    <string name="auth_notice_cancel_waiting">已取消等待老设备批准。</string>
+    <!-- EX-4：cancel 只清本地 pending/暂存密钥、不撤销服务端请求（服务端 pending 由 TTL/老设备拒绝清理） -->
+    <string name="auth_notice_cancel_cleanup_failed">已停止等待；本地入网记录清理失败：%1$s（服务端请求会过期失效）</string>
+    <string name="auth_notice_wipe_done">已清空本机数据，可以重新注册、用恢复种子找回，或让老设备批准入网。</string>
+
+    <!-- 清空本机数据（D7：登录前进不了设置，登录/注册页提供低干扰入口 + 二次确认） -->
+    <string name="auth_wipe_entry">清空本机数据…</string>
+    <string name="auth_wipe_dialog_title">清空本机数据？</string>
+    <string name="auth_wipe_dialog_message">将删除本机账号绑定、本机密钥、本地消息与动态等全部数据，且不可恢复；服务端账号不受影响。清空后可以重新注册、找回账号，或让老设备批准入网。</string>
+    <string name="auth_wipe_confirm">清空本机数据</string>
+    <string name="auth_wipe_cancel">取消</string>
+    <string name="auth_error_wipe_failed">清空本机数据失败：%1$s</string>
+
+    <!-- CoreFailure → 用户文案：通用失败 -->
+    <string name="auth_error_not_ready">客户端还没准备好，或本机已绑定其他账号。请稍后重试；若本机已绑定其他账号，可先清空本机数据后重试。</string>
+    <string name="auth_error_auth_required">登录状态已失效，请重新登录。</string>
+    <!-- AuthRequired(reason) 细分（client-contract §1.7 / §5.9；reason 为 Rust 稳定标签） -->
+    <string name="auth_error_auth_required_login_required">请先登录后再操作。</string>
+    <string name="auth_error_auth_required_device_revoked">本机设备已被吊销，请重新入网或注册。</string>
+    <string name="auth_error_auth_required_account_terminated">账号已被停用，请联系服务支持。</string>
+    <string name="auth_error_auth_required_version_mismatch">客户端版本不兼容，请升级应用后重试。</string>
+    <string name="auth_error_auth_required_password_changed">密码已修改，请重新登录。</string>
+    <string name="auth_error_auth_required_account_recovered">账号已通过恢复种子找回，请重新登录。</string>
+    <string name="auth_error_auth_required_token_rotated">登录凭证已更新，请重新登录。</string>
+    <string name="auth_error_backpressure">操作太频繁，请稍后再试。</string>
+    <string name="auth_error_version_mismatch">客户端与服务端协议版本不一致，请升级应用后重试。</string>
+    <string name="auth_error_internal">内部错误（事件号 %1$s），请稍后重试。</string>
+    <string name="auth_error_cancelled">操作已取消。</string>
+
+    <!-- CoreFailure → 用户文案：服务端协议错误码 -->
+    <string name="auth_error_invalid_credentials">账号或密码不正确。</string>
+    <string name="auth_error_invalid_password">密码不符合要求（至少 %1$d 位）。</string>
+    <string name="auth_error_invalid_account_id">账号 ID 格式不正确。</string>
+    <string name="auth_error_invalid_nickname">昵称格式不正确（1–%1$d 个字符）。</string>
+    <string name="auth_error_invalid_proof">恢复种子格式不正确，请核对后重试。</string>
+    <string name="auth_error_invalid_device_name">设备名应为 1–%1$d 个字符。</string>
+    <string name="auth_error_invalid_request">请求参数不合法，请检查输入后重试。</string>
+    <string name="auth_error_device_request_not_found">入网请求不存在或已过期，请重新发起。</string>
+    <string name="auth_error_device_request_resolved">入网请求已结束（批准/拒绝/过期），请重新发起。</string>
+    <string name="auth_error_request_not_pending">老设备还没有批准，请稍候再试。</string>
+    <string name="auth_error_device_revoked">本机设备已被吊销，请重新注册或用恢复种子找回。</string>
+    <string name="auth_error_forbidden_device">服务端不允许当前设备执行该操作。</string>
+    <string name="auth_error_account_banned">该账号已被封禁，请联系服务支持。</string>
+    <string name="auth_error_rate_limited">操作过于频繁，请稍后再试。</string>
+    <string name="auth_error_unavailable">服务暂时不可用，请稍后重试。</string>
+    <string name="auth_error_not_found">请求的内容不存在。</string>
+    <string name="auth_error_server_internal">服务端内部错误，请稍后重试。</string>
+    <string name="auth_error_unknown_code">操作失败，请稍后重试（错误码：%1$s）</string>
+    <!-- M2 新增服务端错误码（FFI 契约 §4.3.2；bridge CoreErrorCodes 已补同名常量） -->
+    <string name="auth_error_too_many_attempts">尝试过于频繁，请稍后再试。</string>
+    <string name="auth_error_challenge_expired">登录挑战已过期，请重试。</string>
+    <string name="auth_error_invalid_roles">设备角色参数不合法，请重新入网或联系服务支持。</string>
+    <string name="auth_error_invalid_pubkey">设备公钥不合法，请重新发起入网。</string>
+    <string name="auth_error_invalid_signature">设备签名校验失败，请重试登录。</string>
+    <string name="auth_error_registration_closed">当前服务器未开放注册，请改用找回账号或新设备入网。</string>
+    <string name="auth_error_invalid_invite_code">邀请码不正确或已失效。</string>
+    <string name="auth_error_device_limit_reached">该账号的设备数量已达上限，请先在老设备上移除不用的设备。</string>
+    <string name="auth_error_device_already_registered">本机（或该设备公钥）已经注册过，请直接登录或重新发起入网。</string>
+    <string name="auth_error_device_request_exists">已有一条等待中的入网请求，请等待老设备批准或重新发起。</string>
+    <string name="auth_error_forbidden_role">当前角色无权执行该操作。</string>
+    <string name="auth_error_invalid_token">登录凭证已失效，请重新登录。</string>
+
+    <!-- CoreFailure → 用户文案：传输层 -->
+    <string name="auth_error_transport_connect">无法连接服务器，请检查网络和服务器地址。</string>
+    <string name="auth_error_transport_timeout">请求超时，请检查网络后重试。</string>
+    <string name="auth_error_transport_http">服务端响应异常，请稍后重试。</string>
+    <string name="auth_error_transport_sse">实时连接异常，请稍后重试。</string>
+    <string name="auth_error_transport_decode">服务端返回的数据无法解析，可能需要升级应用。</string>
+    <string name="auth_error_transport_cancelled">网络请求已取消。</string>
+
+    <!-- CoreFailure → 用户文案：本地错误 -->
+    <string name="auth_error_local_config">本地配置或服务器地址不合法，请检查后重试。</string>
+    <string name="auth_error_local_storage">本地存储读写失败，请检查存储空间后重试。</string>
+    <string name="auth_error_local_crypto">本机身份密钥不可用（可能被系统清除）。可先用恢复种子找回，或清空本机数据后重新注册/让老设备批准入网。</string>
+</resources>

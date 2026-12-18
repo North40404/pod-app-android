@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- debug 专用：允许本机/模拟器回环地址走 HTTP（adb reverse 联调本地 pod-server-go）。
+         release 不合并本文件，仍保持系统默认（禁止明文 HTTP）。 -->
+    <application android:networkSecurityConfig="@xml/network_security_config" />
+</manifest>

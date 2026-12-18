@@ -1,0 +1,36 @@
+[versions]
+agp = "9.3.1"
+kotlin = "2.4.20"
+composeBom = "2026.06.01"
+# 富内容渲染器 markdown-renderer:1.6.3 发布时对齐的 material3 版本（Compose Multiplatform
+# 1.10.0-alpha05 -> androidx material3 1.5.0-alpha08）。BOM 2026.06.01 只给到 material3 1.4.0，
+# 低于库的构建版本，故显式抬到 spike 实测通过的 1.5.0-alpha08；ui/foundation/runtime 继续用 BOM
+# 的 1.11.4（>= 库要求的 1.11.2）。见 docs/pod-app-android/04-富内容.md §7。
+composeMaterial3 = "1.5.0-alpha08"
+markdownRenderer = "1.6.3"
+junit = "4.13.2"
+activityCompose = "1.12.4"
+lifecycle = "2.10.0"
+navigationCompose = "2.9.8"
+kotlinxCoroutines = "1.11.0"
+# UniFFI Kotlin 绑定的 JNA 运行期；Android 必须用 @aar（带 android-* 的 libjnidispatch.so）。
+jna = "5.12.0"
+
+[libraries]
+androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
+androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
+androidx-compose-ui = { group = "androidx.compose.ui", name = "ui" }
+androidx-compose-foundation = { group = "androidx.compose.foundation", name = "foundation" }
+androidx-compose-runtime = { group = "androidx.compose.runtime", name = "runtime" }
+androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3", version.ref = "composeMaterial3" }
+junit = { group = "junit", name = "junit", version.ref = "junit" }
+markdown-renderer = { group = "io.github.huarangmeng", name = "markdown-renderer", version.ref = "markdownRenderer" }
+androidx-lifecycle-runtime-compose = { group = "androidx.lifecycle", name = "lifecycle-runtime-compose", version.ref = "lifecycle" }
+androidx-lifecycle-viewmodel-compose = { group = "androidx.lifecycle", name = "lifecycle-viewmodel-compose", version.ref = "lifecycle" }
+androidx-navigation-compose = { group = "androidx.navigation", name = "navigation-compose", version.ref = "navigationCompose" }
+kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "kotlinxCoroutines" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

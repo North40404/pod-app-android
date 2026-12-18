@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Pod</string>
+
+    <!-- 底部导航（顺序：会话 / 联系人 / 动态 / 网盘 / 设置） -->
+    <string name="tab_conversations">会话</string>
+    <string name="tab_contacts">联系人</string>
+    <string name="tab_moments">动态</string>
+    <string name="tab_drive">网盘</string>
+    <string name="tab_settings">设置</string>
+</resources>

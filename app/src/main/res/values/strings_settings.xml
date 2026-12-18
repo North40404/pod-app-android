@@ -1,0 +1,199 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 错误映射（CoreFailure → 用户文案；按 code / 传输类型分支） -->
+    <string name="settings_error_auth_required">登录状态已失效，请重新登录</string>
+    <string name="settings_error_not_ready">服务尚未就绪，请稍后重试</string>
+    <string name="settings_error_backpressure">服务繁忙，请稍后重试</string>
+    <string name="settings_error_version_mismatch">客户端与服务器协议版本不一致，请升级应用后重试</string>
+    <string name="settings_error_internal">内部错误，请稍后重试</string>
+    <string name="settings_error_local">本地数据异常，请重启应用后重试</string>
+    <string name="settings_error_transport_connect">网络连接失败，请检查网络后重试</string>
+    <string name="settings_error_transport_timeout">网络请求超时，请稍后重试</string>
+    <string name="settings_error_transport_http">服务器响应异常，请稍后重试</string>
+    <string name="settings_error_transport_sse">实时连接中断，请稍后重试</string>
+    <string name="settings_error_transport_decode">服务器返回数据异常，请升级应用后重试</string>
+    <string name="settings_error_forbidden_device">不能吊销当前设备</string>
+    <string name="settings_error_device_not_found">该设备不存在或已被移除</string>
+    <string name="settings_error_device_revoked">该设备已被吊销</string>
+    <string name="settings_error_device_not_revoked">该设备尚未被吊销，不能删除</string>
+    <string name="settings_error_cannot_purge_current_device">不能删除当前设备</string>
+    <string name="settings_error_invalid_device_name">设备名需为 1–%1$d 个字符，且不能包含控制字符</string>
+    <string name="settings_error_rename_current_only">只能重命名当前设备</string>
+    <string name="settings_error_invalid_request">服务器地址不合法（需以 http:// 或 https:// 开头）</string>
+    <string name="settings_error_rate_limited">操作过于频繁，请稍后重试</string>
+    <string name="settings_error_unavailable">服务暂不可用，请稍后重试</string>
+    <string name="settings_error_unknown">操作失败，请稍后重试（%1$s）</string>
+    <string name="settings_error_cancelled">操作已取消</string>
+    <string name="settings_error_pending_already_resolved">该设备请求已被处理（可能已在其它设备上批准或拒绝），列表已刷新</string>
+    <string name="settings_error_pending_not_found">该设备请求不存在或已过期，列表已刷新</string>
+    <string name="settings_error_pending_not_pending">该设备请求已不在等待批准状态，列表已刷新</string>
+
+    <!-- 本地校验与 ViewModel 提示 -->
+    <string name="settings_server_error_empty">服务器地址不能为空</string>
+    <string name="settings_server_error_scheme">服务器地址不合法：需以 http:// 或 https:// 开头并包含主机名，不能包含空白、查询参数或 # 片段</string>
+    <string name="settings_wipe_error_mismatch">输入与确认码不一致，请重新输入</string>
+    <string name="settings_server_same_notice">服务器地址未变化</string>
+    <string name="settings_notifications_permission_denied">未获得通知权限，通知不会显示；可重新开启开关或到系统设置中授权。</string>
+    <string name="settings_notifications_test_sent">测试通知已发送</string>
+    <string name="settings_notifications_test_failed">无法发送测试通知，请先开启系统通知权限。</string>
+    <string name="settings_rename_error_empty">设备名不能为空</string>
+    <string name="settings_rename_error_too_long">设备名最多 %1$d 个字符</string>
+    <string name="settings_rename_error_control_chars">设备名不能包含控制字符</string>
+    <string name="settings_rename_notice">设备已重命名为：%1$s</string>
+
+    <!-- 页面标题与分节 -->
+    <string name="settings_title">设置</string>
+    <string name="settings_refresh_devices">刷新设备</string>
+    <string name="settings_section_account_devices">账号与信任设备</string>
+    <string name="settings_section_server">服务器</string>
+    <string name="settings_section_notifications">通知</string>
+    <string name="settings_section_appearance">外观</string>
+    <string name="settings_section_files_cache">文件与缓存</string>
+    <string name="settings_section_about">关于</string>
+
+    <!-- 账号与信任设备 -->
+    <string name="settings_account_label">账号</string>
+    <string name="settings_account_logged_out">未登录</string>
+    <string name="settings_account_id">账号 ID：%1$s</string>
+    <string name="settings_current_device">当前设备：%1$s</string>
+    <string name="settings_value_none">—</string>
+    <string name="settings_devices_title">信任设备</string>
+    <string name="settings_refresh">刷新</string>
+    <string name="settings_devices_revoke_hint">当前设备不可吊销或删除；吊销后该设备需要重新认证。已吊销设备可永久删除记录与凭证，历史消息会保留。</string>
+    <string name="settings_retry">重试</string>
+    <string name="settings_devices_login_hint">登录后可查看账号设备。</string>
+    <string name="settings_devices_empty">暂无设备</string>
+    <string name="settings_device_tag_current">本机</string>
+    <string name="settings_device_tag_revoked">已吊销</string>
+    <string name="settings_device_platform_fingerprint">%1$s · 指纹 %2$s</string>
+    <string name="settings_device_unknown_platform">未知平台</string>
+    <string name="settings_device_last_seen">最近活跃：%1$s</string>
+    <string name="settings_device_never_online">从未上线</string>
+    <string name="settings_device_revoke">吊销</string>
+    <string name="settings_device_revoking">吊销中…</string>
+    <string name="settings_device_purge">删除已吊销设备</string>
+    <string name="settings_device_purging">删除中…</string>
+    <string name="settings_device_rename">重命名</string>
+
+    <!-- 待批准请求（本机作为老设备批准/拒绝新设备；与登录前入网 pending 不同域） -->
+    <string name="settings_pending_title">待批准请求</string>
+    <string name="settings_pending_hint">请核对下方设备指纹与老设备/新设备上显示的完全一致；不认识的设备不要批准。</string>
+    <string name="settings_pending_empty">没有待批准的新设备。</string>
+    <string name="settings_pending_refresh_hint">点右上角「刷新设备」可同时刷新待批准请求。</string>
+    <string name="settings_pending_login_hint">登录后可查看待批准的新设备请求。</string>
+    <string name="settings_pending_loading">正在加载待批准请求…</string>
+    <string name="settings_pending_unknown_device">未命名设备</string>
+    <string name="settings_pending_platform">平台：%1$s</string>
+    <string name="settings_pending_roles">角色：%1$s</string>
+    <string name="settings_pending_roles_empty">未声明</string>
+    <string name="settings_pending_role_separator">、</string>
+    <string name="settings_pending_state">状态：%1$s</string>
+    <string name="settings_pending_state_pending">等待批准</string>
+    <string name="settings_pending_state_unknown">未知状态（%1$s）</string>
+    <string name="settings_pending_expires">有效期至：%1$s</string>
+    <string name="settings_pending_fingerprint_label">设备指纹（请逐位核对）</string>
+    <string name="settings_pending_approve">批准</string>
+    <string name="settings_pending_reject">拒绝</string>
+    <string name="settings_pending_approving">批准中…</string>
+    <string name="settings_pending_rejecting">拒绝中…</string>
+    <string name="settings_pending_confirm_approve_title">批准新设备</string>
+    <string name="settings_pending_confirm_reject_title">拒绝新设备</string>
+    <string name="settings_pending_confirm_approve_message">确认批准「%1$s」？批准后该设备将可以登录你的账号。</string>
+    <string name="settings_pending_confirm_reject_message">确认拒绝「%1$s」？拒绝后该设备无法入网，需要重新发起请求。</string>
+    <string name="settings_pending_confirm_security_hint">请确认指纹与待批准设备上显示的完全一致；不一致请拒绝。</string>
+    <string name="settings_pending_notice_approved">已批准设备：%1$s</string>
+    <string name="settings_pending_notice_rejected">已拒绝设备：%1$s</string>
+    <!-- 平台可读名（null/空串走 settings_device_unknown_platform，其余原样兜底） -->
+    <string name="settings_platform_windows">Windows</string>
+    <string name="settings_platform_android">Android</string>
+    <string name="settings_platform_ios">iOS</string>
+    <string name="settings_platform_macos">macOS</string>
+    <string name="settings_platform_linux">Linux</string>
+
+    <!-- 确认对话框与通用按钮 -->
+    <string name="settings_revoke_dialog_title">吊销设备</string>
+    <string name="settings_revoke_dialog_message">确定吊销「%1$s」？该设备会立即登出，之后需要重新认证才能继续使用。</string>
+    <string name="settings_purge_dialog_title">删除已吊销设备</string>
+    <string name="settings_purge_dialog_message">确定永久删除已吊销设备「%1$s」？该设备的记录和凭证会被永久删除，无法恢复；历史消息会保留，不受影响。当前设备不可删除。</string>
+    <string name="settings_purge_notice">已删除已吊销设备记录：%1$s</string>
+    <string name="settings_rename_dialog_title">重命名设备</string>
+    <string name="settings_rename_dialog_message">仅可重命名当前设备；保存后新名称会同步到服务端，并更新本机登录页的显示。</string>
+    <string name="settings_rename_field_label">设备名</string>
+    <string name="settings_rename_name_counter">%1$d/%2$d 字符</string>
+    <string name="settings_logout">退出登录</string>
+    <string name="settings_logout_dialog_message">退出后需要重新输入密码登录；本机设备密钥与本地数据会保留。</string>
+    <string name="settings_logging_out">退出中…</string>
+    <string name="settings_wipe">清空本机数据</string>
+    <string name="settings_wipe_dialog_message">将删除本机账号绑定、本地消息、动态等全部数据，且不可恢复；服务端账号不受影响。</string>
+    <string name="settings_wipe_dialog_input_hint">请输入下方 6 位数字以确认：</string>
+    <string name="settings_wipe_dialog_input_label">6 位数字</string>
+    <string name="settings_wipe_dialog_progress">%1$d/6</string>
+    <string name="settings_wiping">清空中…</string>
+    <string name="settings_banner_dismiss">知道了</string>
+    <string name="settings_cancel">取消</string>
+    <string name="settings_save">保存</string>
+    <string name="settings_saving">保存中…</string>
+
+    <!-- 服务器 -->
+    <string name="settings_server_unset">未设置</string>
+    <string name="settings_server_switch_hint">切换服务器后当前登录会失效，需要重新认证。</string>
+    <string name="settings_server_edit">修改服务器地址</string>
+    <string name="settings_server_address_label">服务器地址</string>
+    <string name="settings_server_address_placeholder">https://pod.example.com</string>
+    <string name="settings_server_reauth_hint">切换后当前登录会失效，需要重新认证；保存时会再次确认。</string>
+    <string name="settings_server_scheme_hint">需以 http:// 或 https:// 开头</string>
+    <string name="settings_server_switch_confirm_title">切换服务器并重新登录？</string>
+    <string name="settings_server_switch_confirm_message">服务器将从 %1$s 切换到 %2$s。切换后当前登录会失效，需要重新登录；如需登录其它账号，请先在登录页清空本机数据。</string>
+    <string name="settings_server_switch_confirm_action">切换并重新登录</string>
+    <string name="settings_server_switching">切换中…</string>
+
+    <!-- 通知（本地通知；不接 FCM） -->
+    <string name="settings_notifications_switch">消息通知</string>
+    <string name="settings_notifications_hint">仅在本应用进程存活时接收通知；不接入 FCM/系统推送，应用被系统结束后不会收到通知。</string>
+    <string name="settings_notifications_system_disabled">系统通知权限未开启，通知不会显示。</string>
+    <string name="settings_notifications_open_system">去系统设置开启</string>
+    <string name="settings_notifications_test">发送测试通知</string>
+
+    <!-- 外观 -->
+    <string name="settings_appearance_follow_system">跟随系统深/浅色</string>
+    <string name="settings_appearance_current">当前：%1$s（系统切换时自动跟随，1.0 不提供手动开关）</string>
+    <string name="settings_appearance_dark">深色</string>
+    <string name="settings_appearance_light">浅色</string>
+    <string name="settings_appearance_font_size_soon">字号调节暂未开放（1.1）</string>
+
+    <!-- 文件与缓存：下载位置（自定义 SAF tree URI；默认图片→相册 Pictures/Pod、非图片→下载/Pod） -->
+    <string name="settings_download_location_title">下载位置</string>
+    <string name="settings_download_location_default">默认（图片保存到相册；文件保存到 下载/Pod）</string>
+    <string name="settings_download_location_custom">自定义：%1$s</string>
+    <string name="settings_download_location_custom_fallback">所选文件夹</string>
+    <string name="settings_download_location_change">更改下载位置…</string>
+    <string name="settings_download_location_reset">恢复默认</string>
+    <string name="settings_download_location_hint">仅用于「保存」附件；查看、打开、分享仍使用应用缓存。Android 11 及以上无法直接选择「下载」根目录，请选择或新建子文件夹。</string>
+    <string name="settings_download_location_selected">下载位置已更改</string>
+    <string name="settings_download_location_reset_notice">已恢复默认下载位置</string>
+    <string name="settings_download_location_pick_failed">无法使用所选文件夹，请重试</string>
+
+    <!-- 文件与缓存：清空所有聊天记录（普通二次确认，不复用清空本机数据的 6 位数字流程） -->
+    <string name="settings_clear_all_chats_hint">仅清除本机所有会话的消息、列表预览与未读；服务端消息保留。Pod系统通知不在范围内。</string>
+    <string name="settings_clear_all_chats_entry">清空所有聊天记录…</string>
+    <string name="settings_clear_all_chats_dialog_title">清空所有聊天记录？</string>
+    <string name="settings_clear_all_chats_dialog_message">将清除本机所有会话的消息、列表预览与未读标记，并向服务端上报全部已读；服务端消息和其他设备不受影响。Pod系统通知不在范围内。</string>
+    <string name="settings_clear_all_chats_dialog_irreversible">本机删除后无法恢复。</string>
+    <string name="settings_clear_all_chats_confirm">清空所有聊天记录</string>
+    <string name="settings_clear_all_chats_clearing">清空中…</string>
+    <string name="settings_clear_all_chats_notice">已清空本机所有聊天记录（%1$d 条）</string>
+    <string name="settings_clear_all_chats_notice_read_failed">已清空本机所有聊天记录（%1$d 条）；已读上报失败：%2$s</string>
+    <string name="settings_cache_clear_entry">清空本地缓存</string>
+    <string name="settings_cache_clear_hint">仅删除附件缓存（图片、文件与预览）；聊天记录不受影响。</string>
+    <string name="settings_cache_clearing">清空中…</string>
+    <string name="settings_cache_cleared">已清空本地缓存</string>
+    <string name="settings_cache_clear_failed">清空本地缓存失败，请稍后重试</string>
+
+    <!-- 关于 -->
+    <string name="settings_about_version">版本</string>
+    <string name="settings_about_protocol_version">协议版本</string>
+    <string name="settings_about_build_info">构建信息</string>
+    <string name="settings_about_licenses">开源许可</string>
+    <string name="settings_about_build_info_placeholder">开发构建（占位，待发布构建信息接入）</string>
+    <string name="settings_about_licenses_placeholder">第三方开源许可清单占位（1.0 发布前补充）</string>
+</resources>
