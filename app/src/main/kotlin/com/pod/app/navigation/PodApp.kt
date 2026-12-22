@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -32,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
@@ -57,11 +59,12 @@ import com.pod.app.feature.notifications.RootNoticePolicy
 import com.pod.app.feature.podsystem.AndroidPodSystemStorage
 import com.pod.app.feature.podsystem.PodSystemStore
 import com.pod.app.platform.AndroidAppPrefs
+import com.pod.app.platform.AndroidNetworkAvailability
 import com.pod.app.platform.AppPrefs
 import com.pod.app.platform.AppVisibility
 import com.pod.app.platform.notifications.AndroidMessageNotifier
-import com.pod.app.platform.notifications.AndroidNotificationCopy
 import com.pod.app.platform.notifications.AndroidNotificationPermission
+import com.pod.app.ui.accessibility.SemanticIds
 import com.pod.app.ui.text.UiMessage
 import com.pod.app.ui.text.asString
 import com.pod.app.ui.text.uiText
@@ -127,7 +130,6 @@ fun PodApp(
     val appPrefs = remember(appContext) { AndroidAppPrefs(appContext) }
     val messageNotifier = remember(appContext) { AndroidMessageNotifier(appContext) }
     val notificationPermission = remember(appContext) { AndroidNotificationPermission(appContext) }
-    val notificationCopy = remember(appContext) { AndroidNotificationCopy(appContext) }
 
     // Pod系统 本地状态（app 级、按账号隔离）：登录后读持久化 + pendingRequests 对账；登出清内存。
     // 单独的记忆 scope 承载事件收集与批准/拒绝动作，PodApp 离开 composition 时 close()。
@@ -157,8 +159,21 @@ fun PodApp(
 
     var bootPhase by remember { mutableStateOf<BootPhase>(BootPhase.Booting) }
     var bootAttempt by remember { mutableIntStateOf(0) }
-    var autoLoginError by remember { mutableStateOf<UiMessage?>(null) }
     var pendingDismissed by remember { mutableStateOf(false) }
+    // 自动登录失败后的重试协调器：网络失败 flag 保持 true；仅用失败是否 retryable 决定重试。
+    // 触发只来自前台可见/网络恢复/手动按钮，一次信号至多一次、in-flight 去重、无自旋循环。
+    val autoLoginScope = rememberCoroutineScope()
+    val autoLoginRecovery = remember(core, autoLoginScope) {
+        AutoLoginRecoveryController(
+            scope = autoLoginScope,
+            autoLogin = { core.autoLogin() },
+            canAttempt = {
+                bootPhase is BootPhase.Ready &&
+                    core.sessionState.value is SessionState.LoggedOut
+            },
+        )
+    }
+    val autoLoginRecoveryState by autoLoginRecovery.state.collectAsStateWithLifecycle()
     // M4 设备名同步去重：记录上次已同步的会话 key（跨配置变更保留，避免旋转/重组重复触发 devices()）。
     var syncedDeviceNameKey by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -176,7 +191,18 @@ fun PodApp(
     // 后台仍按退避继续消费 SSE 事件/通知）。
     LaunchedEffect(core) {
         AppVisibility.visible.collect { visible ->
-            if (visible) core.wakeEventPump()
+            if (visible) {
+                core.wakeEventPump()
+                autoLoginRecovery.onForegroundVisible()
+            }
+        }
+    }
+
+    // 网络恢复信号（default network onAvailable）：与前台/手动信号共用同一个 in-flight 去重。
+    // 注册时若当前已有网络会立即回调一次；没有失败态时 controller 会忽略。
+    LaunchedEffect(core, appContext) {
+        AndroidNetworkAvailability(appContext).availableEvents().collect {
+            autoLoginRecovery.onNetworkAvailable()
         }
     }
 
@@ -186,11 +212,12 @@ fun PodApp(
             core = core,
             prefs = appPrefs,
             notifier = messageNotifier,
-            copy = notificationCopy,
             isAppVisible = { AppVisibility.isVisible() },
             activeConversationId = { activeConversation.value },
             isSystemNotificationEnabled = { notificationPermission.isSystemEnabled() },
             podSystem = podSystemStore,
+            // H2：通知节流/去重使用 host 单调毫秒，不用消息 at_ms。
+            nowMs = { android.os.SystemClock.elapsedRealtime() },
         ).run()
     }
 
@@ -207,9 +234,8 @@ fun PodApp(
             is SessionState.Authenticated -> {
                 appPrefs.clearServerSwitchedNotice()
                 rootNotice = null
-                // 成功认证后清掉上一轮自动登录失败提示，避免下次回到登录页时残留
-                // （例如 Local(CRYPTO) → wipe → 重新入网/D2 被吊销后仍显示旧错误）。
-                autoLoginError = null
+                // 成功认证后清掉上一轮自动登录失败提示/重试资格，避免下次回到登录页时残留。
+                autoLoginRecovery.clear()
             }
 
             is SessionState.LoggedOut -> {
@@ -258,7 +284,7 @@ fun PodApp(
 
     LaunchedEffect(core, bootAttempt) {
         bootPhase = BootPhase.Booting
-        autoLoginError = null
+        autoLoginRecovery.clear()
         try {
             core.start()
             // start() 之后 core 可能已经自动恢复会话（Fake 开发配置即如此），只有仍登出才尝试自动登录。
@@ -267,7 +293,8 @@ fun PodApp(
                     core.autoLogin()
                 } catch (error: CoreException) {
                     // 自动登录失败不是致命错误：留在登录页让用户手动登录，只提示原因。
-                    autoLoginError = error.failure.authMessage()
+                    // 保留 failure.retryable 供前台/网络/手动重试；不写 auto_login_allowed。
+                    autoLoginRecovery.recordFailure(error.failure)
                 }
             }
             bootPhase = BootPhase.Ready
@@ -328,8 +355,11 @@ fun PodApp(
                     core = core,
                     authViewModel = authViewModel,
                     appPrefs = appPrefs,
-                    autoLoginError = autoLoginError,
-                    onDismissAutoLoginError = { autoLoginError = null },
+                    autoLoginError = autoLoginRecoveryState.visibleFailure?.authMessage(),
+                    onDismissAutoLoginError = autoLoginRecovery::dismissNotice,
+                    autoLoginRetrying = autoLoginRecoveryState.retrying,
+                    autoLoginCanRetry = autoLoginRecoveryState.retryable,
+                    onRetryAutoLogin = autoLoginRecovery::onManualRetry,
                     rootNotice = rootNotice,
                     onDismissRootNotice = { rootNotice = null },
                 )
@@ -382,6 +412,9 @@ private fun AuthGate(
     appPrefs: AppPrefs,
     autoLoginError: UiMessage?,
     onDismissAutoLoginError: () -> Unit,
+    autoLoginRetrying: Boolean = false,
+    autoLoginCanRetry: Boolean = false,
+    onRetryAutoLogin: () -> Unit = {},
     rootNotice: RootNotice? = null,
     onDismissRootNotice: () -> Unit = {},
 ) {
@@ -404,6 +437,9 @@ private fun AuthGate(
                     AutoLoginNotice(
                         message = autoLoginError,
                         onDismiss = onDismissAutoLoginError,
+                        onRetry = onRetryAutoLogin,
+                        retrying = autoLoginRetrying,
+                        canRetry = autoLoginCanRetry,
                     )
                 }
                 if (rootNotice != null) {
@@ -486,6 +522,9 @@ private fun StartupErrorScreen(message: UiMessage, onRetry: () -> Unit) {
 private fun AutoLoginNotice(
     message: UiMessage,
     onDismiss: () -> Unit,
+    onRetry: () -> Unit = {},
+    retrying: Boolean = false,
+    canRetry: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val messageText = message.asString()
@@ -511,11 +550,28 @@ private fun AutoLoginNotice(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onErrorContainer,
             )
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.align(Alignment.End),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(stringResource(R.string.shell_got_it))
+                if (canRetry) {
+                    TextButton(
+                        onClick = onRetry,
+                        enabled = !retrying,
+                        modifier = Modifier.testTag(SemanticIds.SHELL_AUTO_LOGIN_RETRY),
+                    ) {
+                        Text(
+                            stringResource(
+                                if (retrying) R.string.shell_auto_login_retrying
+                                else R.string.shell_auto_login_retry,
+                            ),
+                        )
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text(stringResource(R.string.shell_got_it))
+                }
             }
         }
     }

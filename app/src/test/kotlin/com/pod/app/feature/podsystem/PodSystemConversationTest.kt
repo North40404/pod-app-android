@@ -12,10 +12,11 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * Pod系统 作为**普通会话**的列表映射/排序/未读纯逻辑测试（M4 §4.2）：
- * - 已认证才存在；标题精确「Pod系统」（无空格，不是「服务器」）；不置顶；
- * - 置顶普通会话在前，其余（含 Pod系统）按 lastMessageAt 倒序；系统行时间 = 最近活动，无活动 0；
- * - 空线程仍是真实普通会话（空态预览「暂无系统通知」）；未读计入总未读。
+ * Pod系统 作为**普通会话**的列表映射/插入/未读纯逻辑测试（M4 §4.2 + H4）：
+ * - 已认证才存在；标题精确「Pod系统」（无空格，不是「服务器」）；永不置顶；
+ * - 普通行顺序由 core canonical 决定（本测试 fixture 已按 pinned_at DESC→lastMessageAt DESC→id 排序）；
+ *   mergeSystem 只做 PodSystem 单行插入：永在 pinned 后，按 lastMessageAt 插入 unpinned 段（相等普通行在前）；
+ * - 系统行时间 = 最近活动，无活动 0；空线程仍存在；未读计入总未读。
  */
 class PodSystemConversationTest {
 
@@ -117,12 +118,13 @@ class PodSystemConversationTest {
     }
 
     @Test
-    fun `mergeSystem orders pinned normal first then unpinned by last activity including system`() {
+    fun `mergeSystem inserts pod after pinned prefix by core time order and never before pinned`() {
+        // canonical core（pinned_at DESC：p2(9), p1(5) → unpinned u1(300), u2(200)）。
         val p1 = coreConversation("p1", lastMessageAt = 100L, pinnedAt = 5L)
         val p2 = coreConversation("p2", lastMessageAt = 500L, pinnedAt = 9L)
         val u1 = coreConversation("u1", lastMessageAt = 300L)
         val u2 = coreConversation("u2", lastMessageAt = 200L)
-        val core = listOf(p1, p2, u1, u2)
+        val core = listOf(p2, p1, u1, u2)
 
         fun system(time: Long) = assertNotNull(
             PodSystemConversation.summary(
@@ -131,35 +133,31 @@ class PodSystemConversationTest {
             ),
         )
 
-        // 系统行 250：置顶普通会话在前（保持 core 相对顺序），其余按 lastMessageAt 倒序。
+        // 系统行 250：pinned 前缀不变；插入 unpinned tail 中 u2(200) 之前（u1(300) 之后）。
         assertEquals(
-            listOf("p1", "p2", "u1", "pod_system", "u2"),
+            listOf("p2", "p1", "u1", "pod_system", "u2"),
             ConversationsLogic.mergeSystem(core, system(250L)).map { it.conversationId },
         )
-        // 系统行最新（999）：也只能排在置顶会话之后（不置顶，不特殊）。
-        assertEquals(
-            listOf("p1", "p2", "pod_system", "u1", "u2"),
-            ConversationsLogic.mergeSystem(core, system(999L)).map { it.conversationId },
-        )
-        // 无活动（0）：排最后。
-        assertEquals(
-            listOf("p1", "p2", "u1", "u2", "pod_system"),
-            ConversationsLogic.mergeSystem(core, system(0L)).map { it.conversationId },
-        )
-        // 与普通会话时间相同：稳定排序 → 普通会话在前、系统行在后。
-        assertEquals(
-            listOf("p1", "p2", "u1", "pod_system", "u2"),
-            ConversationsLogic.mergeSystem(core, system(300L)).map { it.conversationId },
-        )
-        // 系统行构造本身 pinnedAt = null（不会被当作置顶）。
+        // 系统行 500：在 u1(300) 前；系统行 800：在 u1(300) 前（§3.1 strict `<`；非 §6.2 笔误）。
+        assertEquals(listOf("p2", "p1", "u1", "pod_system", "u2"), ConversationsLogic.mergeSystem(core, system(300L)).map { it.conversationId }, "time equal u1(300) → u1 在前")
+        assertEquals(listOf("p2", "p1", "pod_system", "u1", "u2"), ConversationsLogic.mergeSystem(core, system(800L)).map { it.conversationId })
+        // 系统行最新（999）：也只能排在 pinned 组之后，不置顶。
+        assertEquals(listOf("p2", "p1", "pod_system", "u1", "u2"), ConversationsLogic.mergeSystem(core, system(999L)).map { it.conversationId })
+        // 无活动（0）：排最后（0 与无消息普通行同 0 时普通行在前）。
+        assertEquals(listOf("p2", "p1", "u1", "u2", "pod_system"), ConversationsLogic.mergeSystem(core, system(0L)).map { it.conversationId })
+        // 系统行构造本身 pinnedAt = null；merge 也强制 pod.pinnedAt=null（不会当作置顶）。
         assertNull(system(999L).pinnedAt)
+        val pinnedSystem = system(999L).copy(pinnedAt = 123L)
+        assertEquals(listOf("p2", "p1", "pod_system", "u1", "u2"), ConversationsLogic.mergeSystem(core, pinnedSystem).map { it.conversationId })
+        assertNull(ConversationsLogic.mergeSystem(core, pinnedSystem).first { it.conversationId == "pod_system" }.pinnedAt)
     }
 
     @Test
-    fun `mergeSystem is idempotent and handles existing system row`() {
+    fun `mergeSystem is idempotent and upsert never reorders ordinary rows`() {
+        // canonical core: c2(200) → c1(100).
         val core = listOf(
-            coreConversation("c1", lastMessageAt = 100L),
             coreConversation("c2", lastMessageAt = 200L),
+            coreConversation("c1", lastMessageAt = 100L),
         )
         val system = assertNotNull(
             PodSystemConversation.summary(systemState(entries = listOf(entry(updatedAt = 150L))), nowMs = 1_000L),
@@ -169,10 +167,12 @@ class PodSystemConversationTest {
         // 再次合并（当前列表已含系统行）不会重复。
         val twice = ConversationsLogic.mergeSystem(once, system)
         assertEquals(once, twice, "重复合并不重复添加系统行")
-        // core 增量 upsert 后重新合并：按新的 lastMessageAt 重排。
+        // upsert 只更新行内字段，不排序（旧实现会重排）；顺序由 ConversationsChanged→core 快照决定。
         val updated = ConversationsLogic.upsert(once, coreConversation("c1", lastMessageAt = 500L))
-        val reordered = ConversationsLogic.mergeSystem(updated, system)
-        assertEquals(listOf("c1", "c2", "pod_system"), reordered.map { it.conversationId })
+        assertEquals(listOf("c2", "pod_system", "c1"), updated.map { it.conversationId }, "upsert 不重排")
+        // reload canonical core after c1 becomes latest: [c1(500), c2(200)] + system 150 → pod 在末尾之前按 time：c2(200)>150 → pod 末尾。
+        val reloadedCore = listOf(coreConversation("c1", lastMessageAt = 500L), coreConversation("c2", lastMessageAt = 200L))
+        assertEquals(listOf("c1", "c2", "pod_system"), ConversationsLogic.mergeSystem(reloadedCore, system).map { it.conversationId })
     }
 
     @Test

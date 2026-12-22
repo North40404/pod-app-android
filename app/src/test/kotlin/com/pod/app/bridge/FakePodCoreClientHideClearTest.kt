@@ -33,8 +33,9 @@ class FakePodCoreClientHideClearTest {
 
             client.hideConversation("c1", now)
             assertEquals(listOf("c2"), client.conversations().map { it.conversationId })
+            // H4 hidden_at 分区：visible 全在前，随后 hidden（不可越过 hidden_at）。
             assertEquals(
-                listOf("c1", "c2"),
+                listOf("c2", "c1"),
                 client.conversationsIncludingHidden().map { it.conversationId },
             )
             assertEquals(

@@ -7,20 +7,29 @@ import com.pod.core.FfiAttachmentProgress
 import com.pod.core.FfiAuthSession
 import com.pod.core.FfiConversationMember
 import com.pod.core.FfiConversationSummary
+import com.pod.core.FfiGroupSettings
+import com.pod.core.FfiGroupSettingsPatch
 import com.pod.core.FfiCoreConfig
 import com.pod.core.FfiDeviceInfo
+import com.pod.core.FfiDownloadClass
+import com.pod.core.FfiDownloadOrigin
 import com.pod.core.FfiEvent
 import com.pod.core.FfiKeyStore
 import com.pod.core.FfiLoginResult
 import com.pod.core.FfiMemberRef
+import com.pod.core.FfiContextMessage
 import com.pod.core.FfiMessage
+import com.pod.core.FfiMessageContextWindow
 import com.pod.core.FfiMessagePage
 import com.pod.core.FfiMessageSender
 import com.pod.core.FfiMoment
 import com.pod.core.FfiMomentAuthor
 import com.pod.core.FfiMomentPage
 import com.pod.core.FfiNewDeviceEnrollment
+import com.pod.core.FfiOlderHistoryOutcome
 import com.pod.core.FfiPendingRequest
+import com.pod.core.FfiPendingWarm
+import com.pod.core.FfiWarmStartOutcome
 import com.pod.core.FfiSecretStore
 import com.pod.core.FfiSessionState
 import com.pod.core.FfiStoredIdentity
@@ -134,6 +143,8 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
     val calls get() = gateway.calls
     val pollCalls = CopyOnWriteArrayList<UInt>()
     val pollTimesNanos = CopyOnWriteArrayList<Long>()
+    /** H2 pressure test：每次 pollEvents 返回的 batch size（验证单批 >128）。 */
+    val pollBatchSizes = CopyOnWriteArrayList<Int>()
     val refreshSyncCalls = CopyOnWriteArrayList<Unit>()
     val refreshConversationLimits = CopyOnWriteArrayList<UInt>()
     val conversationQueries = CopyOnWriteArrayList<UInt>()
@@ -164,7 +175,7 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
     val messagesBeforeCalls = CopyOnWriteArrayList<Triple<String, Long, UInt>>()
     val listAgentsCalls = CopyOnWriteArrayList<Unit>()
     val createAgentCalls = CopyOnWriteArrayList<Pair<String, String>>()
-    val updateAgentCalls = CopyOnWriteArrayList<Triple<String, String?, String?>>()
+    val updateAgentCalls = CopyOnWriteArrayList<Quad<String, String?, String?, String?>>()
     val deleteAgentCalls = CopyOnWriteArrayList<String>()
     val ensureDmCalls = CopyOnWriteArrayList<String>()
     val listMomentsCalls = CopyOnWriteArrayList<Pair<UInt, String?>>()
@@ -230,6 +241,10 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
     var renameFailure: Throwable? = null
     /** 非 null 时 `renameDevice` 原样返回它（否则按入参回显一个 current=true 的 FfiDeviceInfo）。 */
     var renameResult: FfiDeviceInfo? = null
+    /** FFI interface 10：updateProfile 调用记录（nickname, avatar）。 */
+    val updateProfileCalls = CopyOnWriteArrayList<Pair<String?, String?>>()
+    var updateProfileResult: FfiAccountInfo = ffiAccount()
+    var updateProfileFailure: Throwable? = null
     var beginResult: FfiNewDeviceEnrollment = enrollment(requestId = "req-1")
     var beginFailure: Throwable? = null
     var pollResult: FfiNewDeviceEnrollment = enrollment(requestId = "req-1")
@@ -239,6 +254,7 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
     var cancelFailure: Throwable? = null
     var refreshSyncFailure: Throwable? = null
     var refreshConversationsFailure: Throwable? = null
+    var refreshConversationsResult: List<FfiConversationSummary> = emptyList()
     /** Backfill 脚本化：handler 优先；否则 failure；否则 result/默认 `{0,0,afterSeq,true}`。 */
     var backfillHandler: ((BackfillCall) -> BackfillResult)? = null
     var backfillFailure: Throwable? = null
@@ -248,20 +264,60 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
     var attachmentDownloadHandler: ((String, String) -> Long)? = null
     var attachmentDownloadFailure: Throwable? = null
     var attachmentDownloadResult: Long? = null
-    /** FFI interface 9：新 `startAttachmentDownloadToPath` 调用记录（fileId, destPath）。 */
+    /** FFI interface 9/16：下载 start 调用记录（fileId, destPath；两类入口共用）。 */
     val attachmentStartCalls = CopyOnWriteArrayList<Pair<String, String>>()
-    /** FFI interface 9：默认创建的下载句柄（按创建顺序）。 */
+    /** FFI interface 16：带 class/origin 的 start 调用记录（按创建顺序）。 */
+    val attachmentStartClassCalls = CopyOnWriteArrayList<FfiDownloadStartCall>()
+    /** FFI interface 9/16：默认创建的下载句柄（按创建顺序）。 */
     val attachmentDownloadHandles = CopyOnWriteArrayList<FakeFfiAttachmentDownloadHandle>()
-    /** FFI interface 9：自定义句柄工厂（优先于默认句柄）；null 时创建 [FakeFfiAttachmentDownloadHandle]。 */
+    /** FFI interface 9/16：自定义句柄工厂（优先于默认句柄）；null 时创建 [FakeFfiAttachmentDownloadHandle]。 */
     var attachmentStartHandler: ((String, String) -> FfiAttachmentDownloadHandle)? = null
-    /** FFI interface 9：`startAttachmentDownloadToPath` 抛错（先于 handler）。 */
+    /** FFI interface 16：带 class/origin 的自定义句柄工厂（优先于 attachmentStartHandler）。 */
+    var attachmentStartWithClassHandler: ((String, String, FfiDownloadClass, FfiDownloadOrigin) -> FfiAttachmentDownloadHandle)? = null
+    /** FFI interface 9/16：start 抛错（先于 handler）。 */
     var attachmentStartFailure: Throwable? = null
+
+    // ---- H1 / FFI17 sync maintenance scheduler（脚本化 fake；策略语义由 core 单测覆盖）----
+    val syncSchedulerEnqueueCalls = CopyOnWriteArrayList<Triple<String, Long, Long>>()
+    val syncSchedulerWarmCandidateCalls = CopyOnWriteArrayList<List<PendingWarm>>()
+    val syncSchedulerHintCalls = CopyOnWriteArrayList<Pair<String, Boolean>>()
+    val syncSchedulerTriggerCalls = CopyOnWriteArrayList<SyncSchedulerTrigger>()
+    val syncSchedulerNextCalls = CopyOnWriteArrayList<Long>()
+    val syncSchedulerReportBackfillCalls = CopyOnWriteArrayList<SyncReportBackfillCall>()
+    val syncSchedulerReportBackfillErrorCalls = CopyOnWriteArrayList<SyncReportBackfillErrorCall>()
+    val syncSchedulerReportWarmCalls = CopyOnWriteArrayList<SyncReportWarmCall>()
+    val syncSchedulerReportWarmErrorCalls = CopyOnWriteArrayList<SyncReportWarmErrorCall>()
+    val syncSchedulerResetCalls = AtomicInteger()
+
+    var syncSchedulerEnqueueHandler: ((String, Long, Long) -> Unit)? = null
+    var syncSchedulerWarmCandidatesHandler: ((List<PendingWarm>) -> Unit)? = null
+    var syncSchedulerHintHandler: ((String, Boolean) -> Unit)? = null
+    var syncSchedulerTriggerHandler: ((SyncSchedulerTrigger) -> Unit)? = null
+    var syncSchedulerResetHandler: (() -> Unit)? = null
+    var syncSchedulerNextHandler: ((Long) -> SyncSchedulerPoll)? = null
+    var syncSchedulerReportBackfillHandler: ((Long, Long, BackfillResult) -> List<SyncSchedulerEffect>)? = null
+    var syncSchedulerReportBackfillErrorHandler: ((Long, Long, SyncFailureFacts) -> List<SyncSchedulerEffect>)? = null
+    var syncSchedulerReportWarmHandler: ((Long, Long, WarmStartOutcome) -> List<SyncSchedulerEffect>)? = null
+    var syncSchedulerReportWarmErrorHandler: ((Long, Long, SyncFailureFacts) -> List<SyncSchedulerEffect>)? = null
+
+    // ---- H2 / FFI18 NotificationGate（脚本化 fake；策略语义由 core Rust gate 单测覆盖）----
+    val notificationDispatchCalls = CopyOnWriteArrayList<NotificationDispatchCall>()
+    var notificationDispatchHandler: ((NotificationGateInput, NotificationGateHost, Long) -> NotificationGateAction)? = null
     var conversationsResult: List<FfiConversationSummary> = emptyList()
     var conversationsFailure: Throwable? = null
     var conversationsIncludingHiddenResult: List<FfiConversationSummary> = emptyList()
     var conversationsIncludingHiddenFailure: Throwable? = null
     var hideConversationFailure: Throwable? = null
     var unhideConversationFailure: Throwable? = null
+    // FFI19：pin/mute setters + read_message_context（A-2 延迟/无门测试可脚本化 handler 阻塞）
+    val setConversationPinnedCalls = CopyOnWriteArrayList<Triple<String, Boolean, Long>>()
+    val setConversationMutedCalls = CopyOnWriteArrayList<Pair<String, Boolean>>()
+    var setConversationPinnedFailure: Throwable? = null
+    var setConversationMutedFailure: Throwable? = null
+    val readMessageContextCalls = CopyOnWriteArrayList<MessageContextCall>()
+    var readMessageContextHandler: ((MessageContextCall) -> FfiMessageContextWindow)? = null
+    var readMessageContextFailure: Throwable? = null
+    var readMessageContextResult: FfiMessageContextWindow = ffiMessageContextWindow()
     var clearConversationMessagesResult: UInt = 0u
     var clearConversationMessagesFailure: Throwable? = null
     var clearAllConversationMessagesResult: UInt = 0u
@@ -269,6 +325,17 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
     var messagesLatestResult: FfiMessagePage = messagePage()
     var messagesBeforeResult: FfiMessagePage = messagePage()
     var messagesFailure: Throwable? = null
+    var pendingWarmStartsResult: List<FfiPendingWarm> = emptyList()
+    var pendingWarmStartsFailure: Throwable? = null
+    val pendingWarmStartsCalls = CopyOnWriteArrayList<Unit>()
+    var warmStartResult: FfiWarmStartOutcome = ffiWarmStartOutcome()
+    var warmStartFailure: Throwable? = null
+    var warmStartHandler: ((String) -> FfiWarmStartOutcome)? = null
+    val warmStartCalls = CopyOnWriteArrayList<String>()
+    var loadOlderResult: FfiOlderHistoryOutcome = ffiOlderHistoryOutcome()
+    var loadOlderFailure: Throwable? = null
+    var loadOlderHandler: ((String, Long, UInt) -> FfiOlderHistoryOutcome)? = null
+    val loadOlderCalls = CopyOnWriteArrayList<Triple<String, Long, UInt>>()
     var sendTextResult: FfiMessage = ffiMessage()
     var sendTextFailure: Throwable? = null
     var retrySendResult: FfiMessage = ffiMessage()
@@ -284,6 +351,27 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
     var deleteAgentFailure: Throwable? = null
     var ensureDmResult: String = "c-agent"
     var ensureDmFailure: Throwable? = null
+    var createGroupResult: FfiConversationSummary = ffiGroupSummary("g1", "新群聊")
+    var createGroupFailure: Throwable? = null
+    val createGroupCalls = CopyOnWriteArrayList<Triple<String, List<String>, FfiGroupSettingsPatch?>>()
+    var renameGroupResult: FfiConversationSummary = ffiGroupSummary("g1", "新群名")
+    var renameGroupFailure: Throwable? = null
+    val renameGroupCalls = CopyOnWriteArrayList<Pair<String, String>>()
+    var updateGroupSettingsResult: FfiGroupSettings = FfiGroupSettings(
+        userInvitePolicy = "owner_only",
+        agentInviteEnabled = false,
+        maxMembers = 50L,
+    )
+    var updateGroupSettingsFailure: Throwable? = null
+    val updateGroupSettingsCalls = CopyOnWriteArrayList<Pair<String, FfiGroupSettingsPatch>>()
+    var addGroupAgentResult: FfiConversationSummary = ffiGroupSummary("g1", "新群聊")
+    var addGroupAgentFailure: Throwable? = null
+    val addGroupAgentCalls = CopyOnWriteArrayList<Pair<String, String>>()
+    var removeGroupMemberResult: FfiConversationSummary = ffiGroupSummary("g1", "新群聊")
+    var removeGroupMemberFailure: Throwable? = null
+    val removeGroupMemberCalls = CopyOnWriteArrayList<Triple<String, String, String>>()
+    var dissolveGroupFailure: Throwable? = null
+    val dissolveGroupCalls = CopyOnWriteArrayList<String>()
     var momentsResult: FfiMomentPage = FfiMomentPage(items = emptyList(), hasMore = false, cursor = null)
     var momentsFailure: Throwable? = null
     var createMomentResult: FfiMoment = ffiMoment()
@@ -351,6 +439,7 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
             repeat(take) { list += events.removeFirst() }
             list
         }
+        pollBatchSizes += out.size
         return out
     }
 
@@ -475,6 +564,13 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
         return renameResult ?: ffiDeviceInfo(deviceId = deviceId, name = name, current = true)
     }
 
+    override fun updateProfile(nickname: String?, avatar: String?): FfiAccountInfo {
+        calls += "updateProfile"
+        updateProfileCalls += nickname to avatar
+        updateProfileFailure?.let { throw it }
+        return updateProfileResult
+    }
+
     override fun beginDeviceEnrollment(
         accountId: String,
         password: String,
@@ -515,7 +611,7 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
     override fun refreshConversations(limit: UInt): List<FfiConversationSummary> {
         refreshConversationLimits += limit
         refreshConversationsFailure?.let { throw it }
-        return emptyList()
+        return refreshConversationsResult
     }
 
     override fun conversations(limit: UInt): List<FfiConversationSummary> {
@@ -538,6 +634,32 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
     override fun unhideConversation(conversationId: String) {
         unhideConversationCalls += conversationId
         unhideConversationFailure?.let { throw it }
+    }
+
+    override fun setConversationPinned(conversationId: String, pinned: Boolean, atMs: Long) {
+        calls += "setConversationPinned"
+        setConversationPinnedCalls += Triple(conversationId, pinned, atMs)
+        setConversationPinnedFailure?.let { throw it }
+    }
+
+    override fun setConversationMuted(conversationId: String, muted: Boolean) {
+        calls += "setConversationMuted"
+        setConversationMutedCalls += conversationId to muted
+        setConversationMutedFailure?.let { throw it }
+    }
+
+    override fun readMessageContext(
+        conversationId: String,
+        targetMessageId: String,
+        targetSeq: Long,
+        limit: UInt,
+    ): FfiMessageContextWindow {
+        val call = MessageContextCall(conversationId, targetMessageId, targetSeq, limit)
+        calls += "readMessageContext"
+        readMessageContextCalls += call
+        readMessageContextHandler?.let { return it(call) }
+        readMessageContextFailure?.let { throw it }
+        return readMessageContextResult
     }
 
     override fun clearConversationMessages(conversationId: String): UInt {
@@ -564,6 +686,33 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
         messagesBeforeCalls += Triple(conversationId, beforeSeq, limit)
         messagesFailure?.let { throw it }
         return messagesBeforeResult
+    }
+
+    override fun pendingWarmStarts(): List<FfiPendingWarm> {
+        calls += "pendingWarmStarts"
+        pendingWarmStartsCalls += Unit
+        pendingWarmStartsFailure?.let { throw it }
+        return pendingWarmStartsResult
+    }
+
+    override fun warmStartConversation(conversationId: String): FfiWarmStartOutcome {
+        calls += "warmStartConversation"
+        warmStartCalls += conversationId
+        warmStartHandler?.let { return it(conversationId) }
+        warmStartFailure?.let { throw it }
+        return warmStartResult
+    }
+
+    override fun loadOlderMessages(
+        conversationId: String,
+        beforeSeq: Long,
+        limit: UInt,
+    ): FfiOlderHistoryOutcome {
+        calls += "loadOlderMessages"
+        loadOlderCalls += Triple(conversationId, beforeSeq, limit)
+        loadOlderHandler?.let { return it(conversationId, beforeSeq, limit) }
+        loadOlderFailure?.let { throw it }
+        return loadOlderResult
     }
 
     override fun sendText(
@@ -608,16 +757,101 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
     override fun startAttachmentDownloadToPath(
         fileId: String,
         destPath: String,
+    ): FfiAttachmentDownloadHandle = startAttachmentDownloadWithClass(
+        fileId,
+        destPath,
+        FfiDownloadClass.CHAT_ATTACH,
+        FfiDownloadOrigin.EXPLICIT,
+    )
+
+    override fun startAttachmentDownloadWithClass(
+        fileId: String,
+        destPath: String,
+        downloadClass: FfiDownloadClass,
+        downloadOrigin: FfiDownloadOrigin,
     ): FfiAttachmentDownloadHandle {
-        calls += "startAttachmentDownloadToPath"
+        calls += "startAttachmentDownloadWithClass"
         attachmentStartCalls += fileId to destPath
+        attachmentStartClassCalls += FfiDownloadStartCall(fileId, destPath, downloadClass, downloadOrigin)
         attachmentStartFailure?.let { throw it }
+        attachmentStartWithClassHandler?.let { return it(fileId, destPath, downloadClass, downloadOrigin) }
         attachmentStartHandler?.let { return it(fileId, destPath) }
         return FakeFfiAttachmentDownloadHandle(fileId, destPath).also { handle ->
             handle.defaultResult = attachmentDownloadResult?.toULong() ?: 0u
             handle.waitResultFailure = attachmentDownloadFailure
             attachmentDownloadHandles += handle
         }
+    }
+
+
+    override fun syncSchedulerEnqueueBackfill(conversationId: String, afterSeq: Long, untilSeq: Long) {
+        calls += "syncSchedulerEnqueueBackfill"
+        syncSchedulerEnqueueCalls += Triple(conversationId, afterSeq, untilSeq)
+        syncSchedulerEnqueueHandler?.invoke(conversationId, afterSeq, untilSeq)
+    }
+
+    override fun syncSchedulerUpdateWarmCandidates(candidates: List<PendingWarm>) {
+        calls += "syncSchedulerUpdateWarmCandidates"
+        syncSchedulerWarmCandidateCalls += candidates
+        syncSchedulerWarmCandidatesHandler?.invoke(candidates)
+    }
+
+    override fun syncSchedulerHintWarmStart(conversationId: String, foreground: Boolean) {
+        calls += "syncSchedulerHintWarmStart"
+        syncSchedulerHintCalls += conversationId to foreground
+        syncSchedulerHintHandler?.invoke(conversationId, foreground)
+    }
+
+    override fun syncSchedulerOnTrigger(trigger: SyncSchedulerTrigger) {
+        calls += "syncSchedulerOnTrigger"
+        syncSchedulerTriggerCalls += trigger
+        syncSchedulerTriggerHandler?.invoke(trigger)
+    }
+
+    override fun syncSchedulerNext(nowMs: Long): SyncSchedulerPoll {
+        calls += "syncSchedulerNext"
+        syncSchedulerNextCalls += nowMs
+        return syncSchedulerNextHandler?.invoke(nowMs) ?: SyncSchedulerPoll()
+    }
+
+    override fun syncSchedulerReportBackfill(jobId: Long, nowMs: Long, result: BackfillResult): List<SyncSchedulerEffect> {
+        calls += "syncSchedulerReportBackfill"
+        syncSchedulerReportBackfillCalls += SyncReportBackfillCall(jobId, nowMs, result)
+        return syncSchedulerReportBackfillHandler?.invoke(jobId, nowMs, result) ?: emptyList()
+    }
+
+    override fun syncSchedulerReportBackfillError(jobId: Long, nowMs: Long, failure: SyncFailureFacts): List<SyncSchedulerEffect> {
+        calls += "syncSchedulerReportBackfillError"
+        syncSchedulerReportBackfillErrorCalls += SyncReportBackfillErrorCall(jobId, nowMs, failure)
+        return syncSchedulerReportBackfillErrorHandler?.invoke(jobId, nowMs, failure) ?: emptyList()
+    }
+
+    override fun syncSchedulerReportWarm(jobId: Long, nowMs: Long, result: WarmStartOutcome): List<SyncSchedulerEffect> {
+        calls += "syncSchedulerReportWarm"
+        syncSchedulerReportWarmCalls += SyncReportWarmCall(jobId, nowMs, result)
+        return syncSchedulerReportWarmHandler?.invoke(jobId, nowMs, result) ?: emptyList()
+    }
+
+    override fun syncSchedulerReportWarmError(jobId: Long, nowMs: Long, failure: SyncFailureFacts): List<SyncSchedulerEffect> {
+        calls += "syncSchedulerReportWarmError"
+        syncSchedulerReportWarmErrorCalls += SyncReportWarmErrorCall(jobId, nowMs, failure)
+        return syncSchedulerReportWarmErrorHandler?.invoke(jobId, nowMs, failure) ?: emptyList()
+    }
+
+    override fun syncSchedulerReset() {
+        calls += "syncSchedulerReset"
+        syncSchedulerResetCalls.incrementAndGet()
+        syncSchedulerResetHandler?.invoke()
+    }
+
+    override fun notificationDispatch(
+        input: NotificationGateInput,
+        host: NotificationGateHost,
+        nowMs: Long,
+    ): NotificationGateAction {
+        calls += "notificationDispatch"
+        notificationDispatchCalls += NotificationDispatchCall(input, host, nowMs)
+        return notificationDispatchHandler?.invoke(input, host, nowMs) ?: NotificationGateAction.None
     }
 
     override fun backfillConversation(
@@ -653,9 +887,14 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
         return createAgentResult
     }
 
-    override fun updateAgent(agentId: String, name: String?, visibility: String?): FfiAgentSummary {
+    override fun updateAgent(
+        agentId: String,
+        name: String?,
+        avatar: String?,
+        visibility: String?,
+    ): FfiAgentSummary {
         calls += "updateAgent"
-        updateAgentCalls += Triple(agentId, name, visibility)
+        updateAgentCalls += Quad(agentId, name, avatar, visibility)
         updateAgentFailure?.let { throw it }
         return updateAgentResult
     }
@@ -671,6 +910,55 @@ class FakeFfiCoreHandle(private val gateway: FakeFfiGateway) : FfiCoreHandle {
         ensureDmCalls += agentId
         ensureDmFailure?.let { throw it }
         return ensureDmResult
+    }
+
+    override fun createGroup(
+        name: String,
+        agentIds: List<String>,
+        settings: FfiGroupSettingsPatch?,
+    ): FfiConversationSummary {
+        calls += "createGroup"
+        createGroupCalls += Triple(name, agentIds, settings)
+        createGroupFailure?.let { throw it }
+        return createGroupResult
+    }
+
+    override fun renameGroup(groupId: String, name: String): FfiConversationSummary {
+        calls += "renameGroup"
+        renameGroupCalls += groupId to name
+        renameGroupFailure?.let { throw it }
+        return renameGroupResult
+    }
+
+    override fun updateGroupSettings(groupId: String, patch: FfiGroupSettingsPatch): FfiGroupSettings {
+        calls += "updateGroupSettings"
+        updateGroupSettingsCalls += groupId to patch
+        updateGroupSettingsFailure?.let { throw it }
+        return updateGroupSettingsResult
+    }
+
+    override fun addGroupAgent(groupId: String, agentId: String): FfiConversationSummary {
+        calls += "addGroupAgent"
+        addGroupAgentCalls += groupId to agentId
+        addGroupAgentFailure?.let { throw it }
+        return addGroupAgentResult
+    }
+
+    override fun removeGroupMember(
+        groupId: String,
+        memberKind: String,
+        memberId: String,
+    ): FfiConversationSummary {
+        calls += "removeGroupMember"
+        removeGroupMemberCalls += Triple(groupId, memberKind, memberId)
+        removeGroupMemberFailure?.let { throw it }
+        return removeGroupMemberResult
+    }
+
+    override fun dissolveGroup(groupId: String) {
+        calls += "dissolveGroup"
+        dissolveGroupCalls += groupId
+        dissolveGroupFailure?.let { throw it }
     }
 
     override fun listMoments(limit: UInt, cursor: String?): FfiMomentPage {
@@ -729,6 +1017,65 @@ data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
 const val PLACEHOLDER_ACCOUNT: String = "acc0000000000"
 const val PLACEHOLDER_DEVICE: String = "d1"
+
+
+fun ffiPendingWarm(
+    conversationId: String = "c1",
+    targetSeq: Long = 45L,
+    generation: Long = 1L,
+    serverRetainedFromSeq: Long? = null,
+    remoteHasMore: Boolean? = null,
+    updatedAt: Long = 0L,
+): FfiPendingWarm = FfiPendingWarm(
+    conversationId = conversationId,
+    targetSeq = targetSeq,
+    generation = generation,
+    serverRetainedFromSeq = serverRetainedFromSeq,
+    remoteHasMore = remoteHasMore,
+    updatedAt = updatedAt,
+)
+
+fun ffiWarmStartOutcome(
+    conversationId: String = "c1",
+    fetched: UInt = 0u,
+    applied: UInt = 0u,
+    headSeq: Long? = null,
+    lastSeq: Long = 45L,
+    recvSeq: Long = 45L,
+    syncedSeq: Long = 45L,
+    localFloorSeq: Long = 45L,
+    stale: Boolean = false,
+): FfiWarmStartOutcome = FfiWarmStartOutcome(
+    conversationId = conversationId,
+    fetched = fetched,
+    applied = applied,
+    headSeq = headSeq,
+    lastSeq = lastSeq,
+    recvSeq = recvSeq,
+    syncedSeq = syncedSeq,
+    localFloorSeq = localFloorSeq,
+    stale = stale,
+)
+
+fun ffiOlderHistoryOutcome(
+    conversationId: String = "c1",
+    fetched: UInt = 0u,
+    applied: UInt = 0u,
+    headSeq: Long? = null,
+    tailSeq: Long? = null,
+    localFloorSeq: Long = 1L,
+    serverHasMore: Boolean = false,
+    retainedFromSeq: Long? = null,
+): FfiOlderHistoryOutcome = FfiOlderHistoryOutcome(
+    conversationId = conversationId,
+    fetched = fetched,
+    applied = applied,
+    headSeq = headSeq,
+    tailSeq = tailSeq,
+    localFloorSeq = localFloorSeq,
+    serverHasMore = serverHasMore,
+    retainedFromSeq = retainedFromSeq,
+)
 
 fun ffiAccount(
     accountId: String = "acc0000000000",
@@ -810,6 +1157,7 @@ fun ffiMessage(
     attachments: List<FfiAttachmentInfo> = emptyList(),
     mentions: List<FfiMemberRef> = emptyList(),
     replyToId: String? = null,
+    replyToSeq: Long? = null,
 ): FfiMessage = FfiMessage(
     rowId = rowId,
     conversationId = conversationId,
@@ -824,6 +1172,7 @@ fun ffiMessage(
     attachments = attachments,
     mentions = mentions,
     replyToId = replyToId,
+    replyToSeq = replyToSeq,
 )
 
 fun messagePage(
@@ -842,6 +1191,29 @@ fun messagePage(
     localFloorSeq = localFloorSeq,
 )
 
+fun ffiGroupSummary(
+    conversationId: String = "g1",
+    title: String = "新群聊",
+    members: List<FfiConversationMember> = emptyList(),
+    settings: FfiGroupSettings = FfiGroupSettings(
+        userInvitePolicy = "owner_only",
+        agentInviteEnabled = true,
+        maxMembers = 50L,
+    ),
+): FfiConversationSummary = conversationSummary(
+    conversationId = conversationId,
+    conversationType = "group",
+    title = title,
+    lastSeq = 0L,
+    readSeq = 0L,
+    unreadCount = 0L,
+    lastPreview = null,
+    lastMessageAt = 0L,
+    updatedAt = 0L,
+    members = members,
+    settings = settings,
+)
+
 fun conversationSummary(
     conversationId: String = "c1",
     conversationType: String = "dm_user",
@@ -857,6 +1229,7 @@ fun conversationSummary(
     pinnedAt: Long? = null,
     updatedAt: Long = 10_000L,
     members: List<FfiConversationMember> = emptyList(),
+    settings: FfiGroupSettings? = null,
 ): FfiConversationSummary = FfiConversationSummary(
     conversationId = conversationId,
     conversationType = conversationType,
@@ -872,6 +1245,7 @@ fun conversationSummary(
     pinnedAt = pinnedAt,
     updatedAt = updatedAt,
     members = members,
+    settings = settings,
 )
 
 fun conversationMember(
@@ -880,12 +1254,14 @@ fun conversationMember(
     role: String = "owner",
     displayName: String = "我",
     avatar: String? = null,
+    joinedAt: Long = 0L,
 ): FfiConversationMember = FfiConversationMember(
     kind = kind,
     id = id,
     role = role,
     displayName = displayName,
     avatar = avatar,
+    joinedAt = joinedAt,
 )
 
 fun agentSummary(
@@ -1033,6 +1409,7 @@ class FakeFfiAttachmentDownloadHandle(
     val waitResultCalls = AtomicInteger()
     val cancelCalls = AtomicInteger()
     val destroyCalls = AtomicInteger()
+    val ackCalls = AtomicInteger()
     val waitResultEntered = CountDownLatch(1)
 
     override fun progress(): FfiAttachmentProgress = progressHandler?.invoke() ?: progressValue
@@ -1050,7 +1427,70 @@ class FakeFfiAttachmentDownloadHandle(
         return defaultResult
     }
 
+    override fun ackProcessed() {
+        ackCalls.incrementAndGet()
+    }
+
     override fun destroy() {
         destroyCalls.incrementAndGet()
     }
 }
+
+/** FFI16 test record: startAttachmentDownloadWithClass(fileId,destPath,class,origin). */
+data class FfiDownloadStartCall(
+    val fileId: String,
+    val destPath: String,
+    val downloadClass: FfiDownloadClass,
+    val downloadOrigin: FfiDownloadOrigin,
+)
+
+data class SyncReportBackfillCall(val jobId: Long, val nowMs: Long, val result: BackfillResult)
+data class SyncReportBackfillErrorCall(val jobId: Long, val nowMs: Long, val failure: SyncFailureFacts)
+data class SyncReportWarmCall(val jobId: Long, val nowMs: Long, val result: WarmStartOutcome)
+data class SyncReportWarmErrorCall(val jobId: Long, val nowMs: Long, val failure: SyncFailureFacts)
+
+/** FFI19 readMessageContext 调用记录（测试断言）。 */
+data class MessageContextCall(
+    val conversationId: String,
+    val targetMessageId: String,
+    val targetSeq: Long,
+    val limit: UInt,
+)
+
+fun ffiContextMessage(
+    messageId: String = "ctx-m1",
+    conversationId: String = "c1",
+    seq: Long = 1L,
+    atMs: Long = 10_000L,
+    sender: FfiMessageSender = FfiMessageSender(kind = "agent", id = "a1", name = "小助手"),
+    text: String = "上下文消息",
+    attachments: List<FfiAttachmentInfo> = emptyList(),
+    mentions: List<FfiMemberRef> = emptyList(),
+    isMine: Boolean = false,
+    replyToId: String? = null,
+    replyToSeq: Long? = null,
+): FfiContextMessage = FfiContextMessage(
+    messageId = messageId,
+    conversationId = conversationId,
+    seq = seq,
+    atMs = atMs,
+    sender = sender,
+    text = text,
+    attachments = attachments,
+    mentions = mentions,
+    isMine = isMine,
+    replyToId = replyToId,
+    replyToSeq = replyToSeq,
+)
+
+fun ffiMessageContextWindow(
+    messages: List<FfiContextMessage> = emptyList(),
+    targetFound: Boolean = false,
+    afterLoaded: Boolean = false,
+    afterErrorCode: String? = null,
+): FfiMessageContextWindow = FfiMessageContextWindow(
+    messages = messages,
+    targetFound = targetFound,
+    afterLoaded = afterLoaded,
+    afterErrorCode = afterErrorCode,
+)

@@ -426,6 +426,32 @@ class UniffiPodCoreClientAuthTest {
         }
     }
 
+    @Test
+    fun autoLoginTransportFailureCanSucceedOnLaterRetryWithoutRecreatingClient() = runBlocking {
+        val h = ClientHarness(prefs = MemoryCorePrefs(serverBaseUrl = "https://pod.example.com", autoLoginAllowed = true))
+        try {
+            h.start()
+            h.handle.autoLoginFailure = FfiException.Transport("connect", "offline", true)
+            failureOf { h.client.autoLogin() }
+            assertTrue(h.prefs.autoLoginAllowed)
+            assertEquals(1, h.handle.autoLoginCalls.size)
+
+            // 网络恢复后同一个 client 再次 autoLogin：flag 与设备身份未被失败破坏。
+            h.handle.autoLoginFailure = null
+            val session = authSession(account = ffiAccount(accountId = "acc1111111111"), deviceId = "d8")
+            h.handle.autoLoginResult = FfiLoginResult.Authenticated(session)
+            val retried = h.client.autoLogin()
+
+            assertTrue(retried is LoginResult.Authenticated)
+            assertTrue(h.client.sessionState.value is SessionState.Authenticated)
+            assertEquals(2, h.handle.autoLoginCalls.size)
+            assertTrue(h.prefs.autoLoginAllowed)
+        } finally {
+            h.client.stop()
+            h.close()
+        }
+    }
+
     // ------------------------------------------------------------------
     // register / recover / logout
     // ------------------------------------------------------------------

@@ -1,5 +1,6 @@
 package com.pod.app.feature.conversations
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,31 +10,41 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Badge
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.flow.distinctUntilChanged
 import com.pod.app.ui.accessibility.SemanticIds
 import com.pod.app.R
 import com.pod.app.bridge.ConversationSummary
+import com.pod.app.ui.components.AvatarImage
 import com.pod.app.bridge.PodCoreClient
 import com.pod.app.feature.podsystem.PodSystemAvatar
 import com.pod.app.feature.podsystem.PodSystemColors
@@ -49,10 +60,10 @@ import com.pod.app.ui.theme.PodSpacing
  * - 行：头像、标题、最后消息预览、时间、未读角标；
  * - 下拉刷新 / 顶栏刷新：**先查本地快照** `conversations()`（core 负责同步，不在这里联网）；
  * - 空态、首屏错误（可重试）、刷新失败（横幅不遮挡内容）；
- * - 点击行回调 [onOpenConversation]（导航接入后 `navController.navigate("chat/{id}")`）。
+ * - 点击行回调 [onOpenConversation] 带 `conversation.title` 作为 titleHint（task-104：聊天页首帧预填真名）。
  *
  * @param client 进程级 core 客户端（**必须已 `start()`**；由 `AppContainer.podCore` 注入）。
- * @param onOpenConversation 打开会话。
+ * @param onOpenConversation 打开会话 `(conversationId, titleHint)`；titleHint 来自列表行 ConversationSummary.title。
  * @param podSystem Pod系统 本地状态（生产由 `PodApp` 创建、`MainShell` 传入）；
  *   传入后已认证时列表始终包含本地合成的普通会话行「Pod系统」（蓝色标题 + 专用头像，
  *   不置顶，按普通会话时间参与排序；未读计入标题角标）。不传时保持旧行为。
@@ -60,16 +71,28 @@ import com.pod.app.ui.theme.PodSpacing
 @Composable
 fun ConversationsScreen(
     client: PodCoreClient,
-    onOpenConversation: (String) -> Unit,
+    onOpenConversation: (String, String?) -> Unit,
     modifier: Modifier = Modifier,
     podSystem: PodSystemStore? = null,
 ) {
     val viewModel: ConversationsViewModel = viewModel(key = "conversations") {
         ConversationsViewModel(client = client, podSystem = podSystem)
     }
+    // 一次性建群成功事件：交给导航层打开新群聊（与 Contacts 的 OpenConversation 同模式）。
+    val currentOnOpenConversation by rememberUpdatedState(onOpenConversation)
+    LaunchedEffect(viewModel) {
+        viewModel.events.collect { event ->
+            when (event) {
+                is ConversationsEvent.OpenConversation -> currentOnOpenConversation(event.conversationId, event.titleHint)
+            }
+        }
+    }
     ConversationsScreenContent(
         viewModel = viewModel,
         onOpenConversation = onOpenConversation,
+        onWarmVisibleConversation = { conversationId ->
+            client.hintWarmStartConversation(conversationId)
+        },
         modifier = modifier,
     )
 }
@@ -77,10 +100,27 @@ fun ConversationsScreen(
 @Composable
 private fun ConversationsScreenContent(
     viewModel: ConversationsViewModel,
-    onOpenConversation: (String) -> Unit,
+    onOpenConversation: (String, String?) -> Unit,
+    onWarmVisibleConversation: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val listState = rememberLazyListState()
+    // 当前列表视口里真正可见的会话优先 warm-start；不把 100 个会话一次性按快照顺序当作"可见"。
+    LaunchedEffect(viewModel, listState) {
+        snapshotFlow {
+            if (state.phase != ConversationsPhase.CONTENT) {
+                emptyList()
+            } else {
+                listState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
+                    state.conversations.getOrNull(item.index)?.conversationId
+                }
+            }
+        }.distinctUntilChanged().collect { visibleIds ->
+            // hint 是 move-to-front：倒序上报使屏幕最上方可见项排在最新（最高优先）。
+            visibleIds.asReversed().forEach(onWarmVisibleConversation)
+        }
+    }
     // 相对时间只在快照变化时重算，避免每帧读系统时钟。
     val nowMs = remember(state.conversations) { System.currentTimeMillis() }
 
@@ -89,6 +129,7 @@ private fun ConversationsScreenContent(
             totalUnread = state.totalUnread,
             refreshing = state.refreshing,
             onRefresh = viewModel::refresh,
+            onCreateGroup = viewModel::openGroupCreateDialog,
         )
         val error = state.error
         if (error != null && state.phase == ConversationsPhase.CONTENT) {
@@ -104,7 +145,7 @@ private fun ConversationsScreenContent(
         ) {
             when (state.phase) {
                 ConversationsPhase.LOADING -> LoadingBlock()
-                ConversationsPhase.ERROR -> LazyColumn(modifier = Modifier.fillMaxSize()) {
+                ConversationsPhase.ERROR -> LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
                     item(key = "conversations:error") {
                         ErrorBlock(
                             error = state.error,
@@ -113,7 +154,7 @@ private fun ConversationsScreenContent(
                         )
                     }
                 }
-                ConversationsPhase.EMPTY -> LazyColumn(modifier = Modifier.fillMaxSize()) {
+                ConversationsPhase.EMPTY -> LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
                     item(key = "conversations:empty") {
                         StatusMessageBlock(
                             title = stringResource(R.string.conversations_empty_title),
@@ -125,6 +166,7 @@ private fun ConversationsScreenContent(
                     }
                 }
                 ConversationsPhase.CONTENT -> LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(vertical = PodSpacing.x4),
                 ) {
@@ -132,17 +174,32 @@ private fun ConversationsScreenContent(
                         ConversationRow(
                             conversation = conversation,
                             nowMs = nowMs,
-                            onClick = { onOpenConversation(conversation.conversationId) },
+                            onClick = { onOpenConversation(conversation.conversationId, conversation.title) },
                         )
                     }
                 }
             }
         }
     }
+
+    state.groupCreate?.let { dialog ->
+        GroupCreateDialog(
+            state = dialog,
+            onNameChange = viewModel::onGroupCreateNameChanged,
+            onToggleAgent = viewModel::toggleGroupCreateAgent,
+            onDismiss = viewModel::dismissGroupCreateDialog,
+            onSubmit = viewModel::submitGroupCreate,
+        )
+    }
 }
 
 @Composable
-private fun ConversationsHeader(totalUnread: Int, refreshing: Boolean, onRefresh: () -> Unit) {
+private fun ConversationsHeader(
+    totalUnread: Int,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
+    onCreateGroup: () -> Unit,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -175,6 +232,15 @@ private fun ConversationsHeader(totalUnread: Int, refreshing: Boolean, onRefresh
                 ),
             )
         }
+        Spacer(Modifier.width(PodSpacing.x4))
+        Button(
+            onClick = onCreateGroup,
+            modifier = Modifier
+                .heightIn(min = PodSizes.minTouchTarget)
+                .testTag(SemanticIds.CONVERSATIONS_GROUP_CREATE),
+        ) {
+            Text(stringResource(R.string.conversations_action_group_create))
+        }
     }
 }
 
@@ -192,6 +258,8 @@ private fun ConversationRow(
     }
     val preview = conversation.lastPreview?.takeIf { it.isNotBlank() }
     val previewText = if (preview != null) preview else stringResource(R.string.conversations_no_messages)
+    val mutedUnread = !isPodSystem && ConversationsLogic.showsMutedUnreadDot(conversation)
+    val mutedUnreadDescription = stringResource(R.string.chat_muted_unread_description)
     val timeText = when (val label = ConversationTime.listTime(conversation.lastMessageAt, nowMs)) {
         ListTimeLabel.None -> ""
         is ListTimeLabel.Text -> label.value
@@ -227,6 +295,14 @@ private fun ConversationRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (!isPodSystem && conversation.pinnedAt != null) {
+                    Spacer(Modifier.width(PodSpacing.x4))
+                    ConversationPinIcon()
+                }
+                if (!isPodSystem && conversation.muted) {
+                    Spacer(Modifier.width(PodSpacing.x4))
+                    ConversationMuteIcon()
+                }
                 Spacer(Modifier.width(PodSpacing.x8))
                 Text(
                     text = timeText,
@@ -244,32 +320,37 @@ private fun ConversationRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                UiText.unreadBadge(conversation.unreadCount)?.let { badge ->
+                if (mutedUnread) {
+                    // Q-ENH-03：muted 行未读 >0 → 灰点无红、无数字；unreadCount/totalUnread 保留。
                     Spacer(Modifier.width(PodSpacing.x8))
-                    Badge { Text(badge) }
+                    Box(
+                        modifier = Modifier
+                            .size(PodSpacing.x8)
+                            .background(
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                                CircleShape,
+                            )
+                            .semantics { contentDescription = mutedUnreadDescription },
+                    )
+                } else {
+                    UiText.unreadBadge(conversation.unreadCount)?.let { badge ->
+                        Spacer(Modifier.width(PodSpacing.x8))
+                        Badge { Text(badge) }
+                    }
                 }
             }
         }
     }
 }
 
-/** 头像：1.0 只有 emoji/文字头像（`ConversationSummary.avatar`），无网络图片。 */
+/** 头像：合法 data URL 图片，空/旧 emoji 文本回退会话标题首字。 */
 @Composable
 private fun ConversationAvatar(conversation: ConversationSummary) {
-    val label = conversation.avatar?.takeIf { it.isNotBlank() }
-        ?: conversation.title.firstOrNull()?.toString()
-        ?: stringResource(R.string.conversations_avatar_fallback)
-    Surface(
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        modifier = Modifier.size(PodSizes.avatarLarge),
-    ) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-            )
-        }
-    }
+    AvatarImage(
+        avatar = conversation.avatar,
+        fallbackName = conversation.title,
+        size = PodSizes.avatarLarge,
+        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+    )
 }

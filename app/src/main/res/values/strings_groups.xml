@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 群聊一期：会话入口 / 建群 / 群聊信息 / 菜单 / 错误文案。 -->
+    <string name="conversations_action_group_create">发起群聊</string>
+    <string name="group_create_dialog_title">发起群聊</string>
+    <string name="group_create_name_label">群聊名称</string>
+    <string name="group_create_name_hint">输入群聊名称</string>
+    <string name="group_create_agents_label">邀请自己的 agent（可不选）</string>
+    <string name="group_create_agents_loading">正在加载 agent…</string>
+    <string name="group_create_agents_empty">还没有自己的 agent，也可以先创建只有你的群聊</string>
+    <string name="group_create_submit">创建</string>
+    <string name="group_create_submitting">创建中…</string>
+    <string name="group_create_cancel">取消</string>
+
+    <string name="chat_menu_group_info">群聊信息</string>
+    <string name="chat_menu_dissolve_group">解散群聊</string>
+    <string name="chat_group_dissolve_dialog_title">解散群聊？</string>
+    <string name="chat_group_dissolve_dialog_message">解散后无法恢复，所有成员将无法再访问该群聊。</string>
+    <string name="group_dissolve_confirm">确认解散</string>
+    <string name="group_dissolve_dissolving">解散中…</string>
+    <string name="group_dissolve_cancel">取消</string>
+
+    <string name="group_info_title">群聊信息</string>
+    <string name="group_info_back">返回群聊</string>
+    <string name="group_info_member_count">成员 %1$d / %2$d</string>
+    <string name="group_info_member_count_unknown_limit">成员 %1$d</string>
+    <string name="group_info_members_section">群成员</string>
+    <string name="group_info_owner_badge">群主</string>
+    <string name="group_info_me_badge">我</string>
+    <string name="group_info_member_account_fallback">我</string>
+    <string name="group_info_member_agent_fallback">Agent</string>
+    <string name="group_info_member_remove">移除</string>
+    <string name="group_info_rename_action">修改群名</string>
+    <string name="group_info_rename_dialog_title">修改群名</string>
+    <string name="group_info_rename_input_label">群聊名称</string>
+    <string name="group_info_rename_confirm">保存</string>
+    <string name="group_info_rename_saving">保存中…</string>
+    <string name="group_info_rename_cancel">取消</string>
+
+    <string name="group_info_invite_section">邀请我的 agent</string>
+    <string name="group_info_invite_hint">仅列出尚未入群的自己的 agent</string>
+    <string name="group_info_invite_action">邀请</string>
+    <string name="group_info_inviting">邀请中…</string>
+    <string name="group_info_invite_disabled">已关闭 agent 邀请，打开开关后才能邀请自己的 agent</string>
+    <string name="group_info_invite_empty">没有可邀请的自己的 agent</string>
+    <string name="group_info_settings_section">群设置</string>
+    <string name="group_info_agent_invite_setting">允许邀请自己的 agent</string>
+    <string name="group_info_agent_invite_setting_hint">关闭后，群主也不能再邀请 agent</string>
+    <string name="group_info_dissolve_action">解散群聊</string>
+    <string name="group_info_dissolve_dialog_message">解散后无法恢复，所有成员将无法再访问该群聊。</string>
+    <string name="group_info_remove_dialog_title">移除成员？</string>
+    <string name="group_info_remove_dialog_message">将「%1$s」移出群聊，历史消息仍会保留。</string>
+    <string name="group_info_remove_confirm">移除</string>
+    <string name="group_info_remove_removing">移除中…</string>
+    <string name="group_info_remove_cancel">取消</string>
+    <string name="group_info_not_found">群聊不存在或已被解散</string>
+    <string name="group_info_read_only_hint">只有群主可以修改群名、成员和设置。</string>
+    <string name="group_info_load_failed">加载群聊信息失败，请重试</string>
+
+    <string name="group_error_invalid_group_name">群聊名称需为 1–40 个字符，且不能包含控制字符</string>
+    <string name="group_error_invalid_member">成员无效或无法加入该群聊</string>
+    <string name="group_error_not_group_owner">只有群主可以执行此操作</string>
+    <string name="group_error_cannot_remove_owner">不能移除群主</string>
+    <string name="group_error_agent_invite_disabled">已关闭 agent 邀请</string>
+    <string name="group_error_group_not_found">群聊不存在或已被解散</string>
+    <string name="group_error_already_member">该 agent 已在群聊中</string>
+    <string name="group_error_member_limit_exceeded">群成员数量已达上限</string>
+    <string name="group_error_forbidden_role">当前身份无权管理群聊</string>
+</resources>

@@ -43,9 +43,10 @@ import kotlinx.coroutines.yield
  * 职责边界（不做业务规则，规则全在 core）：
  * - 参数/结果映射（[FfiMappers]）、`FfiException → CoreFailure`、`FfiEvent → CoreEvent`；
  * - `ffiGate: Mutex` + `Dispatchers.Default` 串行除附件下载外的 FFI 调用、状态/缓存更新与事件映射；
- * - 附件下载走独立 `downloadGate`（不占 `ffiGate`；M4 §2.2）：挂起期间事件泵/发送/刷新/backfill 照常；
- *   活跃/排队句柄登记在 `activeDownloads`，epoch 切换（含 stop）会 cancel 它们；epoch 校验与 FFI start
- *   同持 `ffiGate`，旧结果按 `lifecycleEpoch` 作废；
+ * - 附件下载（task-71 / FFI16）：原 `downloadGate` 已删除，调度/排队/单飞由 core DownloadManager 负责；
+ *   每个 subscription 句柄不占 `ffiGate`（waitResult 在 IO 线程），挂起期间事件泵/发送/刷新/backfill 照常；
+ *   活跃句柄登记在 `activeDownloads`，epoch 切换（含 stop）逐一 cancel 本订阅；epoch 校验与 FFI start
+ *   同持 `ffiGate`，旧结果按 `lifecycleEpoch` 作废；成功订阅等宿主 ackProcessed 后才释放 permit/销毁 handle；
  * - 生命周期（start/stop/configureServer/wipe）、监听 prefs（`server_base_url` / `auto_login_allowed`）；
  * - 事件泵：`pollEvents(256)`（空批 16ms→33ms）、批末 `ConversationChanged` 合成、认证后/在线刷新；
  * - 状态：`sessionState`/`connectionPhase` 与 [events] 的不变量（见类内注释与契约 §1.6/§2）。
@@ -63,7 +64,8 @@ import kotlinx.coroutines.yield
  * - `login()`/`autoLogin()` 用 `storedIdentity.serverOrigin` 做换服短路（D15/N4）；`autoLogin()` 还受
  *   `auto_login_allowed` 与 `serverBaseUrl` 非空门禁。
  *
- * 线程/回调：FFI 调用在 `dispatcher` 上同步执行；除附件下载外都持 `ffiGate`（下载只持 `downloadGate`）。
+ * 线程/回调：FFI 调用在 `dispatcher` 上同步执行；命令持 `ffiGate`；下载的 FFI start 只在短 `ffiGate` 内登记，
+ * waitResult 在独立 IO 线程（无 Kotlin 下载调度 gate）。
  * Keystore foreign-trait 回调发生在该调用线程（`Dispatchers.Default`），回调实现**不得**再进入本客户端
  * （见 `platform/AndroidKeyStore`）。
  *
@@ -85,28 +87,31 @@ class UniffiPodCoreClient(
     private val pollErrorDelayMs: Long = 250L,
     private val refreshThrottleMs: Long = 1_000L,
     private val refreshErrorThrottleMs: Long = 1_000L,
-    // ---- Backfill（10-Backfill 契约 §5）----
-    private val backfillLimit: UInt = 100u,
-    private val backfillMaxRounds: Int = 10,
-    private val backfillMaxAttempts: Int = 3,
-    /** 第 1/2 次失败后的退避；默认 `0.5s` / `1s`（3 次尝试 = 初始 + 2 次重试）。 */
-    private val backfillRetryDelaysMs: List<Long> = listOf(500L, 1_000L),
     private val clock: () -> Long = { System.currentTimeMillis() },
+    /** H1/FFI17 sync scheduler 的单调毫秒时钟（仅同源比较；注入以便单测推进）。 */
+    private val monotonicMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    /** FFI19 readMessageContext 的无门 IO 调度器（生产 Dispatchers.IO；单测可注入）。 */
+    private val contextDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : PodCoreClient {
 
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val ffiGate = Mutex()
 
-    /**
-     * 附件下载独立通道（M4 §2.2）：只串行化下载，不参与 `ffiGate` 的全局命令串行。
-     * 一个下载挂起时，`pollEvents`/发送文本/刷新/backfill 等仍可正常拿 `ffiGate` 执行。
-     *
-     * 用初始 token=1 的 Channel 代替 Mutex：旧 [downloadAttachment] 与新的可取消下载句柄共用这一串行队列，
-     * 新句柄排队时用 select 同时等 token 与取消信号（Mutex.lock 不可 select）。一次仍只跑一个下载。
-     */
-    private val downloadGate = Channel<Unit>(capacity = 1).apply { trySend(Unit) }
+    // FFI19 A-2：read_message_context 是 sync FFI，但内部网络不得占 ffiGate / Core 锁。
+    // 独立 messageContextGate 串行 context 查询；ffiGate 只做极短租约（捕获 handle + active++/finally--）。
+    private val messageContextGate = Mutex()
+    @Volatile private var contextEpoch: Long = 0L
+    private var activeContextReads: Int = 0
+    /** stop/restart/configure 时仍有 context 读取在飞 → 旧 core 延迟到 active==0 再 destroy（防 UAF）。 */
+    private val retiredContextCores = mutableListOf<FfiCoreHandle>()
+
+    // 注（task-71 / FFI16）：原 downloadGate 全局单并发已删除；下载由 core DownloadManager scheduler 调度，
+    // 每类 1 in-flight + queue caps；同 key 多订阅在 core single-flight。
     private val refreshChannel = Channel<Unit>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-    private val backfillSignal = Channel<Unit>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    /** H1/FFI17：单一 sync-maintenance worker 的唤醒信号（合并）。 */
+    private val syncSignal = Channel<Unit>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    /** hint 按调用顺序排队转发给 FFI17（避免多次快速 UI hint 的 launch 乱序；排序仍在 core）。 */
+    private val syncHintChannel = Channel<Pair<String, Boolean>>(capacity = Channel.UNLIMITED)
 
     /** FLOW-PERF-08 回前台唤醒：打断空闲退避等待（drop-oldest，一次性信号）。 */
     private val wakeChannel = Channel<Unit>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
@@ -115,28 +120,29 @@ class UniffiPodCoreClient(
     private var ffi: FfiCoreHandle? = null
     private var pumpJob: Job? = null
     private var refreshJob: Job? = null
-    private var backfillJob: Job? = null
+
+    /** H1/FFI17：单一 sync-maintenance worker（action→execute→report→next/wake timer）。 */
+    private var syncJob: Job? = null
 
     /**
-     * Backfill 队列（均只在 `ffiGate` 内读写；工作协程在 gate 外做网络/退避）。
-     *
-     * - [backfillQueue]：待处理（同会话合并：min(afterSeq) .. max(untilSeq)）；
-     * - [backfillDeferred]：可重试耗尽/续调未完成/NotReady 后保留的缺口，等
-     *   online/SyncStateChanged/refresh/新缺口触发重试；404 与 Fatal 不保留；
-     * - [activeBackfill]：当前正在处理的原始缺口（用于同会话去重/扩展合并）；
-     * - [backfillEpoch]：stop/wipe/start/logout/换服/AuthRequired 时递增，使在途补拉结果失效。
+     * 仅测试用确定性钩子：poll 拿到 action 后、execute 取 gate 前调用；用于构造
+     * poll→reset→execute 竞态（正常为 null）。
      */
-    private val backfillQueue = LinkedHashMap<String, PendingBackfill>()
-    private val backfillDeferred = LinkedHashMap<String, PendingBackfill>()
-    private var activeBackfill: PendingBackfill? = null
-
     @Volatile
-    private var backfillEpoch: Long = 0L
+    internal var syncActionPolledForTest: (suspend (SyncSchedulerAction) -> Unit)? = null
+
+    /**
+     * 仅测试用确定性钩子：report 已进入 NonCancellable、尚未取 ffiGate 时调用；用于构造
+     * stop 持 gate 等 join 的旧死锁（正常为 null）。
+     */
+    @Volatile
+    internal var syncReportBeforeGateForTest: (suspend () -> Unit)? = null
 
     /**
      * 会话生命周期代次（M4 §2.2）：登录/注册/找回/入网完成/登出/换服/wipe/stop/AuthRequired/
      * LoggedOut/Shutdown 等会切换当前会话的路径统一递增（这些路径都会调用
-     * [clearBackfillStateLocked]，故与 `backfillEpoch` 同步递增）。
+     * [clearBackfillStateLocked]）。它保留给附件下载/旧结果代次校验；
+     * 同步维护的队列/epoch/重试/优先级全部在 core FFI17 scheduler（不再有 Kotlin backfillEpoch/warmStartEpoch）。
      *
      * 在途附件下载在开始时捕获该值；返回/失败收尾时若已变化 → 旧结果作废（抛 `Cancelled`，
      * 不修改新会话状态、不把旧结果交给调用方）。
@@ -145,9 +151,10 @@ class UniffiPodCoreClient(
     private var lifecycleEpoch: Long = 0L
 
     /**
-     * 当前活跃的 interface-9 下载（含排队、下载中、等待收尾）；[UniffiAttachmentDownload] 的
-     * init 登记、run finally 移除。并发集合：run finally 不持 `ffiGate`。
-     * `clearBackfillStateLocked` 会逐个 `cancel()`：旧会话不让它继续占 `downloadGate`，
+     * 当前活跃的下载订阅句柄（含 FFI scheduler 排队/auto deferred/下载中/等待收尾）；
+     * [UniffiAttachmentDownload] 的 init 登记、run finally 移除。并发集合：run finally 不持 `ffiGate`。
+     * `clearBackfillStateLocked` 会逐个 `cancel()` 本订阅（配合 core dispose/epoch 使旧会话结果失效）；
+     * 它只是 UI 代次清理，**不再是调度/并发闸门**（调度在 FFI DownloadManager）。
      * `stop()` 的 clear 也走此路径（再配合 Rust task 的 Drop 守卫，避免 waitResult 永等）。
      */
     private val activeDownloads: MutableSet<UniffiAttachmentDownload> =
@@ -172,6 +179,15 @@ class UniffiPodCoreClient(
         extraBufferCapacity = 128,
     )
     override val events: Flow<CoreEvent> = _events.asSharedFlow()
+
+    // I-01：warm 成功且非 stale 时通知已打开的聊天页重读 messagesLatest（替换旧窗口）。
+    // host-only、不重放；发送方用 tryEmit，监听者慢也不阻塞 warm 调度。
+    private val _warmStartResults = MutableSharedFlow<WarmStartOutcome>(
+        replay = 0,
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    override val warmStartResults: Flow<WarmStartOutcome> = _warmStartResults.asSharedFlow()
 
     private val _sessionState = MutableStateFlow<SessionState>(SessionState.LoggedOut)
     override val sessionState: StateFlow<SessionState> = _sessionState.asStateFlow()
@@ -217,8 +233,8 @@ class UniffiPodCoreClient(
                 lastRefreshErrorAt = 0L
                 drainRefreshSignals()
                 drainWakeSignals()
-                clearBackfillStateLocked()
                 ffi = core
+                clearBackfillStateLocked()
 
                 // N1：startWithStores 非空 URL 时会 best-effort configure_server → 入队 LoggedOut。
                 // 在释放 ffiGate 前排空并映射（已 LoggedOut → 被抑制），避免陈旧事件覆盖后续登录。
@@ -236,20 +252,20 @@ class UniffiPodCoreClient(
                     val sawShutdown = drainEventsLocked(core, maxRounds = 16)
                     if (sawShutdown) {
                         ffi = null
-                        runCatching { core.destroy() }
+                        destroyCoreLocked(core)
                         clearBackfillStateLocked()
                         throw CoreException(CoreFailure.Internal("ffi-shutdown"))
                     }
                     startPumpLocked()
                     startRefreshLocked()
-                    startBackfillLocked()
+                    startSyncMaintenanceLocked()
                 } catch (e: CancellationException) {
                     // 启动过程被取消：回滚半初始化状态，避免留下「ffi 非空但无事件泵」的客户端。
-                    backfillJob?.cancel()
-                    backfillJob = null
+                    syncJob?.cancel()
+                    syncJob = null
                     clearBackfillStateLocked()
                     ffi = null
-                    runCatching { core.destroy() }
+                    destroyCoreLocked(core)
                     throw e
                 }
             }
@@ -257,18 +273,26 @@ class UniffiPodCoreClient(
     }
 
     override suspend fun stop() {
+        // 阶段 1（不持 ffiGate）：先 cancel + join 后台 loop。worker 被取消后可能正处
+        // reportSyncActionResult 的 NonCancellable 段、需要重新取得 ffiGate；若 stop 持门等 join 会
+        // 永久自锁（旧缺陷）。这里先让 gate 空出来，join 完成后再进入阶段 2 持门 teardown。
+        withContext(NonCancellable + dispatcher) {
+            pumpJob?.cancel()
+            refreshJob?.cancel()
+            syncJob?.cancel()
+            pumpJob?.join()
+            refreshJob?.join()
+            syncJob?.join()
+            pumpJob = null
+            refreshJob = null
+            syncJob = null
+        }
         ffiGate.withLock {
             // 收尾一旦开始就必须做完：调用方协程在 cancelAndJoin / emit 处被取消时，不能只清一半
             // 状态（旧缺陷：ffi 非 null + pumpJob null，随后 start() 在 ffi != null 短路不重建）。
             withContext(NonCancellable + dispatcher) {
                 val core = ffi ?: return@withContext
                 try {
-                    pumpJob?.cancelAndJoin()
-                    pumpJob = null
-                    refreshJob?.cancelAndJoin()
-                    refreshJob = null
-                    backfillJob?.cancelAndJoin()
-                    backfillJob = null
                     drainRefreshSignals()
                     drainWakeSignals()
                     clearBackfillStateLocked()
@@ -316,21 +340,14 @@ class UniffiPodCoreClient(
                     _events.emit(CoreEvent.Shutdown)
 
                     accountCache = null
-                    runCatching { core.destroy() }.onFailure {
-                        BridgeLog.warn("client", "destroy failed: ${it.javaClass.simpleName}")
-                    }
+                    destroyCoreLocked(core)
                     ffi = null
                     currentServerBaseUrl = normalizeServerUrl(prefs.serverBaseUrl)
                 } finally {
                     if (ffi != null) {
                         // 防御：teardown 中途被异常（非正常取消）打断时，仍把状态收口为“可重建”，
                         // 不允许留下 ffi 非 null 但泵已 null 的半状态让 start() 幂等短路。
-                        pumpJob?.cancelAndJoin()
-                        pumpJob = null
-                        refreshJob?.cancelAndJoin()
-                        refreshJob = null
-                        backfillJob?.cancelAndJoin()
-                        backfillJob = null
+                        // 后台 loop 已在阶段 1 join；这里不再持门 cancelAndJoin（避免同类死锁）。
                         ffi = null
                         accountCache = null
                         resetRefreshStateLocked()
@@ -338,7 +355,7 @@ class UniffiPodCoreClient(
                         _sessionState.value = SessionState.LoggedOut
                         _connectionPhase.value = ConnectionPhase.OFFLINE
                         runCatching { core.shutdown() }
-                        runCatching { core.destroy() }
+                        destroyCoreLocked(core)
                         currentServerBaseUrl = normalizeServerUrl(prefs.serverBaseUrl)
                     }
                 }
@@ -392,7 +409,7 @@ class UniffiPodCoreClient(
             accountCache = null
             return@withFfi LoginResult.DeviceNotRegistered
         }
-        applyLoginResultLocked(core.loginPassword(accountId, password))
+        applyLoginResultLocked(core, core.loginPassword(accountId, password))
     }
 
     override suspend fun autoLogin(): LoginResult {
@@ -412,7 +429,7 @@ class UniffiPodCoreClient(
                 accountCache = null
                 return@withFfi LoginResult.DeviceNotRegistered
             }
-            applyLoginResultLocked(core.autoLogin())
+            applyLoginResultLocked(core, core.autoLogin())
         }
     }
 
@@ -426,7 +443,7 @@ class UniffiPodCoreClient(
             nickname = nickname,
             inviteCode = inviteCode,
         ).toBridge()
-        applyAuthenticatedLocked(session)
+        applyAuthenticatedLocked(core, session)
         session
     }
 
@@ -438,7 +455,7 @@ class UniffiPodCoreClient(
             recoverySeed = recoverySeed,
             newPassword = newPassword,
         ).toBridge()
-        applyAuthenticatedLocked(session)
+        applyAuthenticatedLocked(core, session)
         session
     }
 
@@ -507,6 +524,19 @@ class UniffiPodCoreClient(
         // 改名不换 token/会话：不动状态缓存/账号/补拉队列；只把服务端回填的 DeviceInfo 交给调用方。
         withFfi { core -> core.renameDevice(deviceId, name).toBridge() }
 
+    override suspend fun updateProfile(nickname: String?, avatar: String?): AccountInfo =
+        withFfi { core ->
+            val updated = core.updateProfile(nickname, avatar).toBridge()
+            // 资料更新不是登录/登出：不发 SessionStateChanged 事件，但当前账号的 StateFlow
+            // 和事件泵重建 Authenticated 所用的 accountCache 必须立即换成服务端回填值。
+            val current = _sessionState.value
+            if (current is SessionState.Authenticated && current.account.accountId == updated.accountId) {
+                accountCache = updated
+                _sessionState.value = current.copy(account = updated)
+            }
+            updated
+        }
+
     override suspend fun purgeDevice(deviceId: String) {
         // 成功不发事件；调用方刷新 devices()。404/400/409 按协议错误透传，401 走 withFfi 统一收尾。
         withFfi { core -> core.purgeDevice(deviceId) }
@@ -530,7 +560,7 @@ class UniffiPodCoreClient(
         withFfi { core ->
             val session = core.completeDeviceEnrollment(requestId).toBridge()
             // 同 login 收尾；重复 complete 幂等返回同一会话（状态相同 → 不重复 emit）。
-            applyAuthenticatedLocked(session)
+            applyAuthenticatedLocked(core, session)
             session
         }
 
@@ -550,12 +580,95 @@ class UniffiPodCoreClient(
             core.conversationsIncludingHidden(limit.toLimitUInt()).map { it.toBridge() }
         }
 
+    override suspend fun refreshConversations(limit: Int): List<ConversationSummary> =
+        withFfi { core -> core.refreshConversations(limit.toLimitUInt()).map { it.toBridge() } }
+
     override suspend fun hideConversation(conversationId: String, atMs: Long) {
         withFfi { core -> core.hideConversation(conversationId, atMs) }
     }
 
     override suspend fun unhideConversation(conversationId: String) {
         withFfi { core -> core.unhideConversation(conversationId) }
+    }
+
+    override suspend fun setConversationPinned(conversationId: String, pinned: Boolean, atMs: Long) {
+        withFfi { core -> core.setConversationPinned(conversationId, pinned, atMs) }
+    }
+
+    override suspend fun setConversationMuted(conversationId: String, muted: Boolean) {
+        withFfi { core -> core.setConversationMuted(conversationId, muted) }
+    }
+
+    /**
+     * FFI19 A-2 无门只读 context：
+     * - messageContextGate 串行 context；ffiGate 仅两段极短租约（捕获 handle/epoch + active++；finally active--）；
+     * - 真正阻塞的 sync FFI 在 [contextDispatcher] 上执行，不占 ffiGate / Core 锁，事件泵/通知/普通命令不被阻塞；
+     * - stop/restart/configure 的 contextEpoch++ 让旧结果作废；旧 core 在 active>0 时进入 retiredContextCores，
+     *   等最后一条在飞 context 结束后再 destroy（不 UAF、不 double destroy）；
+     * - AuthRequired 原样抛 CoreException(AuthRequired)：core 已 note_net_error 并发 AuthRequired 事件，
+     *   这里**不**调用 applyAuthRequiredLocked 合成第二份事件；其它错误映射原样。
+     */
+    override suspend fun readMessageContext(
+        conversationId: String,
+        targetMessageId: String,
+        targetSeq: Long,
+        limit: Int,
+    ): MessageContextWindow = messageContextGate.withLock {
+        val lease = ffiGate.withLock {
+            val core = ffi ?: throw CoreException(CoreFailure.NotReady("core 未启动"))
+            activeContextReads += 1
+            core to contextEpoch
+        }
+        try {
+            val ffiWindow = try {
+                withContext(contextDispatcher) {
+                    lease.first.readMessageContext(
+                        conversationId,
+                        targetMessageId,
+                        targetSeq,
+                        limit.toLimitUInt(),
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FfiException) {
+                val failure = e.toCoreFailure()
+                // AuthRequired 是 core 已做 auth-loss 收口的真实错误（可能同时让 epoch 变化），保留原错误；
+                // 其余在 epoch 已变（logout/换服/stop/restart）时按 stale → Cancelled 丢弃。
+                if (failure !is CoreFailure.AuthRequired && lease.second != contextEpoch) {
+                    throw CoreException(CoreFailure.Cancelled)
+                }
+                throw CoreException(failure)
+            } catch (e: Throwable) {
+                if (lease.second != contextEpoch) throw CoreException(CoreFailure.Cancelled)
+                BridgeLog.warn("context", "read failed: ${e.javaClass.simpleName}")
+                throw CoreException(CoreFailure.Internal("message-context"))
+            }
+            if (lease.second != contextEpoch) throw CoreException(CoreFailure.Cancelled)
+            ffiWindow.toBridge()
+        } finally {
+            // cancel-safe cleanup：调用方可能已 cancel（quoteJumpJob.cancel / 清空 / 回最新 / AuthRequired 等）。
+            // 若这里的 ffiGate.withLock 是可取消挂起，就会在等门时抛 CancellationException 并跳过
+            // activeContextReads-- / retiredContextCores destroy → active 永久泄漏、旧 core 永不销毁。
+            // withContext(NonCancellable) 保证租约归还与 retired core 清理一定完成（即使正等 ffiGate）。
+            withContext(NonCancellable) {
+                val retired = ffiGate.withLock {
+                    activeContextReads -= 1
+                    if (activeContextReads <= 0) {
+                        val list = retiredContextCores.toList()
+                        retiredContextCores.clear()
+                        list
+                    } else {
+                        emptyList()
+                    }
+                }
+                for (core in retired) {
+                    runCatching { core.destroy() }.onFailure {
+                        BridgeLog.warn("context", "retired destroy failed: ${it.javaClass.simpleName}")
+                    }
+                }
+            }
+        }
     }
 
     override suspend fun clearConversationMessages(conversationId: String): Int =
@@ -575,6 +688,41 @@ class UniffiPodCoreClient(
         core.messagesBefore(conversationId, beforeSeq, limit.toLimitUInt()).toBridge()
     }
 
+    override suspend fun pendingWarmStarts(): List<PendingWarm> =
+        withFfi { core -> core.pendingWarmStarts().map { it.toBridge() } }
+
+    /**
+     * 手动 warm 旁路（诊断/旧测试）：不会通知 scheduler（设计 §5.5）。UI 正常路径走 scheduler action。
+     * 只用 lifecycleEpoch 防止旧会话迟到成功通知到新会话。
+     */
+    override suspend fun warmStartConversation(conversationId: String): WarmStartOutcome {
+        val epoch = lifecycleEpoch
+        val outcome = withFfi { core -> core.warmStartConversation(conversationId).toBridge() }
+        if (!outcome.stale && epoch == lifecycleEpoch) _warmStartResults.tryEmit(outcome)
+        return outcome
+    }
+
+    override suspend fun loadOlderMessages(
+        conversationId: String,
+        beforeSeq: Long,
+        limit: Int,
+    ): OlderHistoryOutcome = withFfi { core ->
+        core.loadOlderMessages(conversationId, beforeSeq, limit.toLimitUInt()).toBridge()
+    }
+
+    // ---- 自动 warm-start / backfill 统一调度（FFI17 core SyncMaintenanceScheduler）----
+
+    /**
+     * UI 优先级 hint → FFI17 scheduler.hint_warm_start；不保存任何 host 侧 hint/排序状态。
+     * 仅用 FIFO channel 把调用按原顺序交给 maintenance worker（排序/去重/上限全在 core）。
+     */
+    override fun hintWarmStartConversation(conversationId: String, foreground: Boolean) {
+        val id = conversationId.trim()
+        if (id.isEmpty() && !foreground) return
+        syncHintChannel.trySend(id to foreground)
+        signalSyncMaintenance()
+    }
+
     override suspend fun sendText(
         conversationId: String,
         text: String,
@@ -586,6 +734,77 @@ class UniffiPodCoreClient(
 
     override suspend fun retrySend(clientMsgId: String): Message =
         withFfi { core -> core.retrySend(clientMsgId).toBridge() }
+
+    // ---- 附件上传（FFI interface 14） ---------------------------------
+
+    override suspend fun startAttachmentUploads(
+        requests: List<AttachmentUploadRequest>,
+    ): List<AttachmentUploadView> = withFfi { core ->
+        core.startAttachmentUploads(requests.map { it.toFfi() }).map { it.toBridge() }
+    }
+
+    override suspend fun cancelAttachmentUpload(uploadId: Long) {
+        withFfi { core -> core.cancelAttachmentUpload(uploadId.toULong()) }
+    }
+
+    override suspend fun releaseAttachmentUploadDrafts(
+        conversationId: String,
+        uploadIds: List<Long>,
+    ) {
+        withFfi { core ->
+            core.releaseAttachmentUploadDrafts(conversationId, uploadIds.map { it.toULong() })
+        }
+    }
+
+    override suspend fun retryAttachmentUpload(uploadId: Long): AttachmentUploadView = withFfi { core ->
+        core.retryAttachmentUpload(uploadId.toULong()).toBridge()
+    }
+
+    override suspend fun sendTextWithAttachments(
+        conversationId: String,
+        text: String,
+        clientMsgId: String,
+        replyToMessageId: String?,
+        attachments: List<AttachmentInfo>,
+    ): Message = withFfi { core ->
+        core.sendTextWithAttachments(
+            conversationId = conversationId,
+            text = text,
+            clientMsgId = clientMsgId,
+            replyToMessageId = replyToMessageId,
+            attachments = attachments.map { it.toFfi() },
+        ).toBridge()
+    }
+
+    override suspend fun attachmentLimits(): AttachmentLimits =
+        withFfi { core -> core.attachmentLimits().toBridge() }
+
+    override suspend fun refreshAttachmentLimits(): AttachmentLimits =
+        withFfi { core -> core.refreshAttachmentLimits().toBridge() }
+
+    override suspend fun attachmentUsage(): AttachmentUsage =
+        withFfi { core -> core.attachmentUsage().toBridge() }
+
+    override suspend fun refreshAttachmentUsage(): AttachmentUsage =
+        withFfi { core -> core.refreshAttachmentUsage().toBridge() }
+
+    // ---- 服务器附件清理（FFI interface 15） ----
+
+    override suspend fun attachmentCleanupPreview(): AttachmentCleanupPreview =
+        withFfi { core -> core.attachmentCleanupPreview().toBridge() }
+
+    override suspend fun cleanupAttachments(scope: String): AttachmentCleanupResult =
+        withFfi { core -> core.cleanupAttachments(scope).toBridge() }
+
+    // ---- H2 / FFI18 NotificationGate ----
+
+    override suspend fun notificationDispatch(
+        input: NotificationGateInput,
+        host: NotificationGateHost,
+        nowMs: Long,
+    ): NotificationGateAction = withFfi { core ->
+        core.notificationDispatch(input, host, nowMs)
+    }
 
     override suspend fun markRead(conversationId: String, readSeq: Long) {
         withFfi { core -> core.markRead(conversationId, readSeq) }
@@ -607,13 +826,21 @@ class UniffiPodCoreClient(
     override suspend fun downloadAttachment(fileId: String, destPath: String): Long {
         // 旧 API 保留无进度/不可外部取消的界面语义，但内部复用 interface-9 句柄：
         // 这样 epoch 与 FFI start 同锁、失败/401 同一收尾，并且可被登出/stop 的活跃下载登记表取消。
-        val handle = startAttachmentDownload(fileId, destPath)
-        return try {
+        val handle = startAttachmentDownload(
+            fileId = fileId,
+            destPath = destPath,
+            downloadClass = AttachmentDownloadClass.CHAT_ATTACH,
+            origin = AttachmentDownloadOrigin.EXPLICIT,
+        )
+        val written = try {
             handle.awaitResult()
         } catch (e: CancellationException) {
             handle.cancel()
             throw e
         }
+        // 旧 blocking wrapper 没有额外 decode/preview 阶段：成功拿到字节后立即 ack 再返回（释放 permit）。
+        handle.ackProcessed()
+        return written
     }
 
     /** 下载起始快照：在 `ffiGate` 内捕获；不可变。 */
@@ -658,29 +885,39 @@ class UniffiPodCoreClient(
     }
 
     // -----------------------------------------------------------------
-    // 附件进度 / 取消（FFI interface 9）
+    // 附件进度 / 取消（FFI interface 16 = interface 9 additive class/origin）
     // -----------------------------------------------------------------
 
     /**
-     * 可读进度、可取消的附件下载（FFI interface 9）：后台任务与旧 [downloadAttachment] 共用
-     * `downloadGate` 串行队列，不占 `ffiGate`。
+     * 可读进度、可取消的附件下载订阅（FFI interface 16）：**不再有 Kotlin `downloadGate`**；
+     * 调度/排队/单飞由 core FFI DownloadManager（attachment_download_scheduler）负责。
      *
-     * - 调用立即返回句柄；后台任务依次：排队（取消可打断）→ 代次核对 → `startAttachmentDownloadToPath`
+     * - 调用立即返回订阅句柄；后台任务依次：取消早到检查 → 代次核对 → `startAttachmentDownloadWithClass`
      *   → `Dispatchers.IO` 上阻塞 `waitResult()` → 代次核对/成功收尾；
+     * - [downloadClass]/[origin] 原样交给 FFI：自动可见图片 = INTERACTIVE + AUTO_PREFETCH；
+     *   点击 Preview/下载/保存/重试 = EXPLICIT。同 key 多个订阅各得一个句柄，共享一次 transfer；
      * - [AttachmentDownload.progress] 读 FFI 快照；成功收尾把 `received` 校准为 waitResult 字节数；
-     * - 排队期间取消/代次变化 → 不触 FFI，`awaitResult` 抛 `CoreFailure.Cancelled`；
-     *   已开始时 `cancel()` 调用 FFI `cancel()`，`waitResult()` 返回 `Cancelled` 后正常收口；
+     * - 取消早到/代次变化 → 不触 FFI，`awaitResult` 抛 [CoreFailure.Cancelled]；
+     *   已开始后 `cancel()` 只取消本订阅（FG scheduler 最后一个订阅者才中止 transfer），
+     *   `waitResult()` 返回 Cancelled 后正常收口；
+     * - 显式 QueueFull / auto-候选溢出的 Backpressure 由 FFI 抛出并经 [settleDownloadFailure] 映射给调用方；
+     *   auto deferred 不抛错（FFI 返回挂起句柄）；
      * - 失败收尾复用 [settleDownloadFailure]（401 仅代次未变时走既有认证失效；陈旧 → Cancelled）；
-     * - 无论成功/失败/取消都释放 `downloadGate` 并销毁 FFI 句柄，不遗留后台 task。
+     * - 无论成功/失败/取消都销毁 FFI 句柄，不遗留后台 task。
      */
-    override suspend fun startAttachmentDownload(fileId: String, destPath: String): AttachmentDownload {
+    override suspend fun startAttachmentDownload(
+        fileId: String,
+        destPath: String,
+        downloadClass: AttachmentDownloadClass,
+        origin: AttachmentDownloadOrigin,
+    ): AttachmentDownload {
         val start = ffiGate.withLock {
             DownloadStart(
                 core = ffi ?: throw CoreException(CoreFailure.NotReady("core 未启动")),
                 epoch = lifecycleEpoch,
             )
         }
-        return UniffiAttachmentDownload(start, fileId, destPath)
+        return UniffiAttachmentDownload(start, fileId, destPath, downloadClass, origin)
     }
 
     /**
@@ -691,6 +928,8 @@ class UniffiPodCoreClient(
         private val start: DownloadStart,
         private val fileId: String,
         private val destPath: String,
+        private val downloadClass: AttachmentDownloadClass,
+        private val origin: AttachmentDownloadOrigin,
     ) : AttachmentDownload {
         private val lock = Any()
         private val result = CompletableDeferred<Long>()
@@ -700,6 +939,8 @@ class UniffiPodCoreClient(
         private var cancelRequested = false
         private var ffiHandle: FfiAttachmentDownloadHandle? = null
         private var finished = false
+        private var succeeded = false
+        private var acked = false
 
         @Volatile
         private var latestProgress = AttachmentDownloadProgress(received = 0L, total = null)
@@ -728,31 +969,62 @@ class UniffiPodCoreClient(
             // FFI cancel 非阻塞、幂等、任意线程可调。
             synchronized(lock) {
                 cancelRequested = true
-                ffiHandle?.cancel()
+                if (!finished) ffiHandle?.cancel()
             }
         }
 
         override suspend fun awaitResult(): Long = result.await()
 
+        /**
+         * FFI16：成功订阅的宿主处理（decode/preview/fanout/保存）完成后再 ack；最后一个订阅者 ack 才释放 permit。
+         * 成功时保留 FFI handle 到 ack（或 drop 兜底）；ack 后立刻 destroy。失败/取消不 ack。
+         */
+        override fun ackProcessed() {
+            var toDestroy: FfiAttachmentDownloadHandle? = null
+            synchronized(lock) {
+                if (acked) return
+                acked = true
+                val handle = ffiHandle ?: return
+                try {
+                    handle.ackProcessed()
+                } catch (e: RuntimeException) {
+                    BridgeLog.warn("client", "download ackProcessed failed: ${e.javaClass.simpleName}")
+                }
+                if (finished) {
+                    ffiHandle = null
+                    toDestroy = handle
+                }
+            }
+            destroyFfiDownloadHandle(toDestroy)
+        }
+
+        private fun destroyFfiDownloadHandle(handle: FfiAttachmentDownloadHandle?) {
+            if (handle == null) return
+            try {
+                handle.destroy()
+            } catch (e: RuntimeException) {
+                BridgeLog.warn("client", "download handle destroy failed: ${e.javaClass.simpleName}")
+            }
+        }
+
         private suspend fun run() {
-            var gateHeld = false
             var handle: FfiAttachmentDownloadHandle? = null
             try {
-                // 排队可取消：取消信号先到 → 不取 token、不触 FFI。
-                val acquired = select {
-                    downloadGate.onReceive { true }
-                    cancelSignal.onAwait { false }
-                }
-                gateHeld = acquired
-                if (!acquired || cancelSignal.isCompleted) throw CoreException(CoreFailure.Cancelled)
+                // 取消先到 → 不触 FFI。调度队列由 core FFI DownloadManager 持有（不再有 Kotlin downloadGate）。
+                if (cancelSignal.isCompleted) throw CoreException(CoreFailure.Cancelled)
                 // 代次核对与 FFI start 必须同持 `ffiGate`：否则间隙内登出+重登会让旧任务用新
-                // 会话 token 启动下载。start 只做前置校验并立即返回句柄（不等待网络）。
+                // 会话 token 启动下载。start 只做 scheduler subscribe/auto deferred 入队并立即返回句柄。
                 val started = try {
                     ffiGate.withLock {
                         if (ffi !== start.core || lifecycleEpoch != start.epoch) {
                             throw CoreException(CoreFailure.Cancelled)
                         }
-                        start.core.startAttachmentDownloadToPath(fileId, destPath)
+                        start.core.startAttachmentDownloadWithClass(
+                            fileId = fileId,
+                            destPath = destPath,
+                            downloadClass = downloadClass.toFfi(),
+                            downloadOrigin = origin.toFfi(),
+                        )
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -778,8 +1050,9 @@ class UniffiPodCoreClient(
                 ensureDownloadEpochCurrent(start)
                 synchronized(lock) {
                     // 先冻结进度快照（received == waitResult 字节数）再交付结果：完成后 progress() 不再触 FFI。
+                    // 成功时保留 ffiHandle 等宿主 ackProcessed；失败/取消才在 finally 立即 destroy。
                     finished = true
-                    ffiHandle = null
+                    succeeded = true
                     latestProgress = latestProgress.copy(received = written)
                 }
                 result.complete(written)
@@ -794,19 +1067,13 @@ class UniffiPodCoreClient(
                 BridgeLog.warn("client", "ffi download failed: ${e.javaClass.simpleName}")
                 result.completeExceptionally(CoreException(CoreFailure.Internal("ffi-download")))
             } finally {
-                synchronized(lock) {
+                val destroyNow = synchronized(lock) {
                     finished = true
-                    ffiHandle = null
+                    // 成功且尚未 ack → 保留 handle 等 ackProcessed；失败/取消或已 ack → 现在 destroy。
+                    if (succeeded && !acked) null else ffiHandle.also { ffiHandle = null }
                 }
-                try {
-                    // waitResult 已返回/取消已发出后才销毁；destroy 不隐式取消后台 task。
-                    handle?.destroy()
-                } catch (e: RuntimeException) {
-                    BridgeLog.warn("client", "download handle destroy failed: ${e.javaClass.simpleName}")
-                } finally {
-                    if (gateHeld) downloadGate.trySend(Unit)
-                    activeDownloads.remove(this)
-                }
+                destroyFfiDownloadHandle(destroyNow)
+                activeDownloads.remove(this)
             }
         }
     }
@@ -824,8 +1091,9 @@ class UniffiPodCoreClient(
     override suspend fun updateAgent(
         agentId: String,
         name: String?,
+        avatar: String?,
         visibility: String?,
-    ): AgentSummary = withFfi { core -> core.updateAgent(agentId, name, visibility).toBridge() }
+    ): AgentSummary = withFfi { core -> core.updateAgent(agentId, name, avatar, visibility).toBridge() }
 
     override suspend fun deleteAgent(agentId: String) {
         // M4 §3.2：仅软删 agent；不改本地会话/消息、不发事件；调用方刷新 agents()/会话显示。
@@ -834,6 +1102,37 @@ class UniffiPodCoreClient(
 
     override suspend fun ensureDmAgentConversation(agentId: String): String =
         withFfi { core -> core.ensureDmAgentConversation(agentId) }
+
+    // ---- 群聊一期（FFI interface 13；权限/校验由 server/core）----
+
+    override suspend fun createGroup(
+        name: String,
+        agentIds: List<String>,
+        settings: GroupSettingsPatch?,
+    ): ConversationSummary = withFfi { core ->
+        core.createGroup(name, agentIds, settings?.toFfi()).toBridge()
+    }
+
+    override suspend fun renameGroup(groupId: String, name: String): ConversationSummary =
+        withFfi { core -> core.renameGroup(groupId, name).toBridge() }
+
+    override suspend fun updateGroupSettings(groupId: String, patch: GroupSettingsPatch): GroupSettings =
+        withFfi { core -> core.updateGroupSettings(groupId, patch.toFfi()).toBridge() }
+
+    override suspend fun addGroupAgent(groupId: String, agentId: String): ConversationSummary =
+        withFfi { core -> core.addGroupAgent(groupId, agentId).toBridge() }
+
+    override suspend fun removeGroupMember(
+        groupId: String,
+        memberKind: String,
+        memberId: String,
+    ): ConversationSummary = withFfi { core ->
+        core.removeGroupMember(groupId, memberKind, memberId).toBridge()
+    }
+
+    override suspend fun dissolveGroup(groupId: String) {
+        withFfi { core -> core.dissolveGroup(groupId) }
+    }
 
     override suspend fun moments(limit: Int, cursor: String?): MomentPage =
         withFfi { core -> core.listMoments(limit.toLimitUInt(), cursor).toBridge() }
@@ -881,8 +1180,14 @@ class UniffiPodCoreClient(
             }
         }
 
-    private suspend fun applyAuthenticatedLocked(session: AuthSession) {
-        // 新认证会话：丢弃上一会话遗留的补拉队列/在途请求（epoch 递增使旧结果失效）。
+    /**
+     * H1/R6 登录成功唯一共享入口（loginPassword/autoLogin/register/recover/completeDeviceEnrollment）。
+     * 顺序：clear(reset) → session/event → refresh → fresh pendingWarmStarts → update candidates →
+     * on_trigger(AuthSucceeded) → （若当前已 Online 紧接 on_trigger(Online)）→ wake worker。
+     * **AuthSucceeded 之后绝不 reset**（避免把刚设的 online/trigger 清掉）。
+     */
+    private suspend fun applyAuthenticatedLocked(core: FfiCoreHandle, session: AuthSession) {
+        // 唯一 login reset：清旧 scheduler/信号/旧下载代次；之后 fresh 读 candidates。
         clearBackfillStateLocked()
         accountCache = session.account
         setAutoLoginAllowed(true)
@@ -894,12 +1199,26 @@ class UniffiPodCoreClient(
         // 认证后首次刷新：置 0 表示立即（不等待 1s 节流），由 refreshJob 异步执行（不阻塞返回）。
         lastRefreshAt = 0L
         signalRefresh()
+        refreshWarmCandidatesLocked(core)
+        try {
+            core.syncSchedulerOnTrigger(SyncSchedulerTrigger.AUTH_SUCCEEDED)
+            if (_connectionPhase.value.isOnline) {
+                core.syncSchedulerOnTrigger(SyncSchedulerTrigger.ONLINE)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FfiException) {
+            BridgeLog.warn("sync", "auth trigger failed: ${e.toCoreFailure().code}")
+        } catch (e: Throwable) {
+            BridgeLog.warn("sync", "auth trigger failed: ${e.javaClass.simpleName}")
+        }
+        wakeSyncMaintenanceLocked()
     }
 
-    private suspend fun applyLoginResultLocked(result: FfiLoginResult): LoginResult = when (result) {
+    private suspend fun applyLoginResultLocked(core: FfiCoreHandle, result: FfiLoginResult): LoginResult = when (result) {
         is FfiLoginResult.Authenticated -> {
             val session = result.session.toBridge()
-            applyAuthenticatedLocked(session)
+            applyAuthenticatedLocked(core, session)
             LoginResult.Authenticated(session)
         }
         FfiLoginResult.DeviceNotRegistered -> {
@@ -1015,11 +1334,14 @@ class UniffiPodCoreClient(
                             val stillRunning = runCatching { core.isRunning() }.getOrDefault(false)
                             if (!stillRunning) {
                                 emitTerminalLocked()
-                                backfillJob?.cancel()
-                                backfillJob = null
+                                syncJob?.cancel()
+                                syncJob = null
                                 clearBackfillStateLocked()
                                 ffi = null
-                                runCatching { core.destroy() }
+                                destroyCoreLocked(core)
+                                // FFI-03：必须先于释放 ffiGate 清掉 pumpJob。本协程尚未 return（isActive 仍 true），
+                                // 并发的 start() 若只看 isActive 会误以为旧泵仍可用，新 core 就永远没有 pollEvents。
+                                pumpJob = null
                                 return@withContext PollOutcome(count = 0, exit = true)
                             }
                             return@withContext PollOutcome(count = 0, failed = true)
@@ -1032,11 +1354,14 @@ class UniffiPodCoreClient(
                             collectBackfill = true,
                         )
                         if (mapped.sawShutdown) {
-                            backfillJob?.cancel()
-                            backfillJob = null
+                            syncJob?.cancel()
+                            syncJob = null
                             clearBackfillStateLocked()
                             ffi = null
-                            runCatching { core.destroy() }
+                            destroyCoreLocked(core)
+                            // FFI-03：同 poll 错误分支；清引用须在释放 ffiGate 前，防止并发 start() 被
+                            // 旧 pumpJob.isActive 挡住而新 core 没有 pollEvents。
+                            pumpJob = null
                         }
                         PollOutcome(
                             count = events.size,
@@ -1054,6 +1379,11 @@ class UniffiPodCoreClient(
                     }
                     outcome.count == 0 -> {
                         idleRounds += 1
+                        // I-02：core 可在一次空 poll 内静默把会话标 warm_pending（30s reconcile /
+                        // apply BackfillNeeded 转 pending）而不 emit Event；空批后补发一次 host scan，
+                        // 否则 pending 可能永远无人执行。信号合并（channel cap=1），无 pending 时只是一次
+                        // 本地 pendingWarmStarts 读；真正 FFI warm 仍在 dispatcher worker 上。
+                        wakeSyncMaintenanceLocked()
                         // FLOW-PERF-08：空批指数退避（前 5 轮仍 quick，之后逐步到上限）；
                         // 被 wakeEventPump（回前台）打断时 idleRounds 归零 → 下一轮即快轮询。
                         if (pumpWait(idleDelayMs(idleRounds))) idleRounds = 0
@@ -1105,9 +1435,21 @@ class UniffiPodCoreClient(
                             } catch (e: Throwable) {
                                 emitRefreshErrorLocked(e.javaClass.simpleName)
                             }
-                            // 「refresh」也是保留缺口的重试时机（与 online/SyncStateChanged 同源）。
+                            // H1/FFI17：refresh 成功是统一 trigger（deferred promote 由 scheduler 处理）；
+                            // candidates 由 worker 下一轮 next 前 fresh 刷新。
                             if (refreshed && _sessionState.value is SessionState.Authenticated) {
-                                promoteDeferredBackfillLocked()
+                                // 普通 trigger 顺序：fresh candidates → update → on_trigger → wake。
+                                refreshWarmCandidatesLocked(core)
+                                try {
+                                    core.syncSchedulerOnTrigger(SyncSchedulerTrigger.REFRESH_SUCCEEDED)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: FfiException) {
+                                    BridgeLog.warn("sync", "refresh trigger failed: ${e.toCoreFailure().code}")
+                                } catch (e: Throwable) {
+                                    BridgeLog.warn("sync", "refresh trigger failed: ${e.javaClass.simpleName}")
+                                }
+                                wakeSyncMaintenanceLocked()
                             }
                             // AuthRequired 已把 refresh 状态归零；不要在本轮末尾又写回 lastRefreshAt。
                             if (authRequired) {
@@ -1204,412 +1546,440 @@ private fun FfiAttachmentProgress.toAttachmentDownloadProgress(): AttachmentDown
     }
 
     // =====================================================================
-    // Backfill（10-Backfill 契约 §5）：BackfillNeeded → 队列 → 工作协程 → 续调/重试
+    // H1 / FFI17: SyncMaintenanceScheduler host adapter
     // =====================================================================
-    //
-    // 设计要点：
-    // - 事件泵在 `ffiGate` 内把 `BackfillNeeded` 入队并 `trySend` 唤醒工作协程；**绝不在泵内调
-    //   backfillConversation**（避免与 poll/命令互锁）。
-    // - 工作协程在 `ffiGate` 外等待唤醒/退避；每次 FFI 调用经 `backfillCall` 短暂持锁
-    //   （与其它 FFI 调用同锁语义；调用期间事件泵延迟，契约接受），返回后立即释放锁，
-    //   因此补回的消息能由下一次 pollEvents 映射、事件泵不会死锁/永久阻塞。
-    // - 队列/延迟重试/active 状态均只在 `ffiGate` 内读写；`backfillEpoch` 在
-    //   stop/wipe/start/logout/换服/AuthRequired 时递增，使在途结果/续调失效。
-    // - 同一会话合并（min afterSeq .. max untilSeq）；同会话 active 覆盖则去重，扩展则入队
-    //   合并范围（重复由 core 幂等处理）；不同会话按入队顺序串行（同一时间只一个补拉）。
-    // - 重试：每轮最多 3 次尝试（默认 0.5s/1s 退避；Transport/429/5xx/Backpressure）；
-    //   401/AuthRequired 交既有状态路径并清队列；404 丢弃并日志；400/其它非重试 Fatal
-    //   发一次 `CoreEvent.Error("sync.backfill", "failed:<code>")` 后丢弃（不自愈、不风暴）；
-    //   NotReady 静默保留；可重试耗尽发 `retry_exhausted:<code>` 并把剩余缺口放入 deferred，
-    //   等 online/SyncStateChanged/refresh/新 BackfillNeeded 再重试（不自动忙等/死循环）。
-    // - `complete=false` → 以 `(lastSeq, untilSeq)` 续调，最多 10 轮；无进展或 10 轮仍未覆盖
-    //   按失败处理（Error + 保留剩余缺口）。
+    // 策略/队列/合并/轮次/重试/退避/defer/优先级/warm terminal/online gate 全部在 core FFI17。
+    // 这里只有一个 worker：refresh pending candidates → next(now) → 执行 action → report → 循环或等 wake。
 
-    private data class PendingBackfill(
-        val conversationId: String,
-        val afterSeq: Long,
-        val untilSeq: Long,
-    )
+    private sealed interface SyncActionResult {
+        data class Backfill(val result: BackfillResult) : SyncActionResult
+        data class Warm(val outcome: WarmStartOutcome) : SyncActionResult
+        data class Failure(val failure: CoreFailure) : SyncActionResult
+        data object Cancelled : SyncActionResult
 
-    private sealed interface BackfillCallOutcome {
-        data class Success(val result: BackfillResult) : BackfillCallOutcome
-
-        data class Failure(val failure: CoreFailure) : BackfillCallOutcome
-
-        data object Aborted : BackfillCallOutcome
+        /** poll 之后 lifecycleEpoch/reset 或 worker job 已失效：不得再调 core，也不 report（scheduler 已 reset）。 */
+        data object Stale : SyncActionResult
     }
 
-    private sealed interface BackfillWork {
-        data class Run(val request: PendingBackfill, val epoch: Long) : BackfillWork
+    private data class SyncMaintenanceRound(val executed: Boolean, val wakeAtMs: Long?)
 
-        data object None : BackfillWork
+    private data class SyncPollSnapshot(val poll: SyncSchedulerPoll, val lifecycleEpoch: Long)
 
-        data object Exit : BackfillWork
-    }
-
-    private sealed interface BackfillRoundOutcome {
-        data class Success(val result: BackfillResult) : BackfillRoundOutcome
-
-        data class Failure(val failure: CoreFailure, val retryable: Boolean) : BackfillRoundOutcome
-
-        data class Discard(val failure: CoreFailure) : BackfillRoundOutcome
-
-        data object NotReady : BackfillRoundOutcome
-
-        data object Cancelled : BackfillRoundOutcome
-
-        data object AuthRequired : BackfillRoundOutcome
-
-        data object Aborted : BackfillRoundOutcome
-    }
-
+    /**
+     * 会话生命周期切换（start/stop/configure/wipe/logout/AuthRequired/登录成功共享入口）的统一点：
+     * FFI17 `sync_scheduler_reset()` + 清 signal + lifecycleEpoch++/取消旧下载。
+     * 仅在登录成功共享入口的开头调用一次，AuthSucceeded 之后不会再 reset。
+     */
     private fun clearBackfillStateLocked() {
-        backfillEpoch += 1
-        // 所有会切换当前会话的路径都会走到这里：同步使在途附件下载的旧结果失效（M4 §2.2）。
-        lifecycleEpoch += 1
-        // 旧会话的在途下载不能继续占着 downloadGate 拖住新会话；cancel() 非阻塞，其收尾
-        // （settle/return token）在释放 ffiGate 后自行完成。排队中的 handle 也会因 cancelSignal 退出。
-        for (download in activeDownloads.toList()) {
-            download.cancel()
-        }
-        backfillQueue.clear()
-        backfillDeferred.clear()
-        activeBackfill = null
-        while (backfillSignal.tryReceive().isSuccess) {
-            // 丢弃陈旧唤醒（新请求/触发会重新 trySend）。
-        }
-    }
-
-    private fun mergeBackfill(a: PendingBackfill, b: PendingBackfill): PendingBackfill =
-        PendingBackfill(
-            conversationId = a.conversationId,
-            afterSeq = minOf(a.afterSeq, b.afterSeq),
-            untilSeq = maxOf(a.untilSeq, b.untilSeq),
-        )
-
-    private fun mergeIntoBackfillQueueLocked(request: PendingBackfill) {
-        val existing = backfillQueue[request.conversationId]
-        backfillQueue[request.conversationId] =
-            if (existing != null) mergeBackfill(existing, request) else request
-    }
-
-    /**
-     * `BackfillNeeded` 入队（仅在事件泵路径、`ffiGate` 内调用）。
-     *
-     * 同会话：
-     * - 已有 active 且新范围被其覆盖 → 去重忽略；否则把 `active ∪ new` 入队（active 结束后重取；
-     *   core 对已存在消息幂等）；
-     * - 有 deferred（此前最终失败）→ 合并并提升回队列（新缺口即重试触发）；
-     * - 有 queued → 合并范围。
-     */
-    private fun enqueueBackfillLocked(request: PendingBackfill) {
-        if (_sessionState.value !is SessionState.Authenticated) {
-            BridgeLog.warn("backfill", "BackfillNeeded ignored (not authenticated)")
-            return
-        }
-        if (request.untilSeq <= request.afterSeq) {
-            BridgeLog.warn("backfill", "empty gap ignored")
-            return
-        }
-        val active = activeBackfill
-        if (active != null && active.conversationId == request.conversationId) {
-            if (request.afterSeq >= active.afterSeq && request.untilSeq <= active.untilSeq) {
-                BridgeLog.warn("backfill", "gap covered by active request (deduped)")
-                return
-            }
-            mergeIntoBackfillQueueLocked(mergeBackfill(active, request))
-            backfillSignal.trySend(Unit)
-            return
-        }
-        val deferred = backfillDeferred.remove(request.conversationId)
-        if (deferred != null) {
-            mergeIntoBackfillQueueLocked(mergeBackfill(deferred, request))
-            backfillSignal.trySend(Unit)
-            return
-        }
-        mergeIntoBackfillQueueLocked(request)
-        backfillSignal.trySend(Unit)
-    }
-
-    /** online/SyncStateChanged/refresh 成功时把 deferred 缺口重新排入队列（不自动忙等）。 */
-    private fun promoteDeferredBackfillLocked() {
-        if (backfillDeferred.isEmpty()) return
-        if (_sessionState.value !is SessionState.Authenticated) return
-        for (request in backfillDeferred.values) {
-            mergeIntoBackfillQueueLocked(request)
-        }
-        backfillDeferred.clear()
-        backfillSignal.trySend(Unit)
-    }
-
-    private fun startBackfillLocked() {
-        if (backfillJob?.isActive == true) return
-        backfillJob = scope.launch(dispatcher) { backfillLoop() }
-    }
-
-    private suspend fun backfillLoop() {
-        while (currentCoroutineContext().isActive) {
-            // 无信号时挂起（不轮询、不耗 CPU）；stop/wipe/start 的清理会 cancel 或清空队列。
-            backfillSignal.receiveCatching().getOrNull() ?: break
-            while (currentCoroutineContext().isActive) {
-                val work = ffiGate.withLock {
-                    val core = ffi
-                    if (core == null) {
-                        BackfillWork.Exit
-                    } else {
-                        val entry = backfillQueue.entries.firstOrNull()
-                        if (entry == null) {
-                            BackfillWork.None
-                        } else {
-                            backfillQueue.remove(entry.key)
-                            activeBackfill = entry.value
-                            BackfillWork.Run(entry.value, backfillEpoch)
-                        }
-                    }
-                }
-                when (work) {
-                    BackfillWork.Exit -> return
-                    BackfillWork.None -> break
-                    is BackfillWork.Run -> {
-                        processBackfill(work)
-                        // 让出调度：给事件泵机会 poll 补回的消息/其它事件，再处理下一个缺口。
-                        yield()
-                    }
-                }
-            }
-        }
-    }
-
-    private suspend fun processBackfill(work: BackfillWork.Run) {
-        val epoch = work.epoch
-        var request = work.request
-        val maxRounds = backfillMaxRounds.coerceAtLeast(1)
-        var rounds = 0
-        while (rounds < maxRounds && currentCoroutineContext().isActive) {
-            rounds += 1
-            when (val outcome = runBackfillRound(epoch, request)) {
-                BackfillRoundOutcome.Aborted -> return
-
-                BackfillRoundOutcome.AuthRequired -> {
-                    finishBackfillAuthFailure(epoch)
-                    BridgeLog.warn("backfill", "auth required; queued backfills cleared")
-                    return
-                }
-
-                BackfillRoundOutcome.Cancelled -> {
-                    finishBackfillAbort(epoch)
-                    return
-                }
-
-                BackfillRoundOutcome.NotReady -> {
-                    finishBackfillFailure(epoch, request, defer = true)
-                    BridgeLog.warn("backfill", "core not ready; gap deferred")
-                    return
-                }
-
-                is BackfillRoundOutcome.Discard -> {
-                    finishBackfillDiscard(epoch)
-                    BridgeLog.warn(
-                        "backfill",
-                        "discarded status=${outcome.failure.status} code=${outcome.failure.code}",
-                    )
-                    return
-                }
-
-                is BackfillRoundOutcome.Failure -> {
-                    // 可重试错误耗尽（退避后仍失败）保留缺口等后续触发；其它非重试 Fatal
-                    // （400/403/Local/Internal…）只提示一次并丢弃（重试也不会自愈，避免风暴）。
-                    val applied = finishBackfillFailure(epoch, request, defer = outcome.retryable)
-                    if (!applied) return
-                    val detail = if (outcome.retryable) {
-                        "retry_exhausted:${outcome.failure.code}"
-                    } else {
-                        "failed:${outcome.failure.code}"
-                    }
-                    BridgeLog.warn("backfill", "failed (${outcome.failure.code}); gap deferred")
-                    emitBackfillError(detail)
-                    return
-                }
-
-                is BackfillRoundOutcome.Success -> {
-                    val result = outcome.result
-                    if (!isBackfillEpochCurrent(epoch)) return
-                    if (result.complete) {
-                        finishBackfillSuccess(epoch)
-                        return
-                    }
-                    if (result.lastSeq <= request.afterSeq) {
-                        // 防御：complete=false 但无进展 → 不能死循环。
-                        if (finishBackfillFailure(epoch, request, defer = true)) {
-                            emitBackfillError("incomplete")
-                        }
-                        return
-                    }
-                    request = request.copy(afterSeq = result.lastSeq)
-                    if (rounds >= maxRounds) {
-                        if (finishBackfillFailure(epoch, request, defer = true)) {
-                            emitBackfillError("incomplete")
-                        }
-                        return
-                    }
-                    // 继续下一轮；每轮之间已释放 ffiGate，事件泵可 poll 上一轮消息。
-                }
-            }
-        }
-    }
-
-    /** 一轮（最多 [backfillMaxAttempts] 次尝试，可重试错误按 [backfillRetryDelaysMs] 退避）。 */
-    private suspend fun runBackfillRound(
-        epoch: Long,
-        request: PendingBackfill,
-    ): BackfillRoundOutcome {
-        val maxAttempts = backfillMaxAttempts.coerceAtLeast(1)
-        var attempt = 0
-        while (attempt < maxAttempts && currentCoroutineContext().isActive) {
-            attempt += 1
-            when (val call = backfillCall(epoch, request)) {
-                BackfillCallOutcome.Aborted -> return BackfillRoundOutcome.Aborted
-
-                is BackfillCallOutcome.Success -> return BackfillRoundOutcome.Success(call.result)
-
-                is BackfillCallOutcome.Failure -> {
-                    val failure = call.failure
-                    if (authReasonOf(failure) != null) return BackfillRoundOutcome.AuthRequired
-                    if (failure is CoreFailure.Cancelled) return BackfillRoundOutcome.Cancelled
-                    if (failure is CoreFailure.NotReady) return BackfillRoundOutcome.NotReady
-                    if (failure is CoreFailure.Protocol && failure.httpStatus == 404) {
-                        return BackfillRoundOutcome.Discard(failure)
-                    }
-                    val retryable = isRetryableBackfillFailure(failure)
-                    if (retryable && attempt < maxAttempts) {
-                        val delayMs = backfillRetryDelaysMs.getOrElse(attempt - 1) {
-                            backfillRetryDelaysMs.lastOrNull() ?: 0L
-                        }
-                        BridgeLog.warn(
-                            "backfill",
-                            "retryable failure attempt=$attempt/$maxAttempts code=${failure.code}; backoff=${delayMs}ms",
-                        )
-                        if (delayMs > 0) delay(delayMs)
-                        continue
-                    }
-                    return BackfillRoundOutcome.Failure(failure, retryable)
-                }
-            }
-        }
-        currentCoroutineContext().ensureActive()
-        return BackfillRoundOutcome.Failure(CoreFailure.Internal("backfill"), retryable = false)
-    }
-
-    /**
-     * 单次 `backfillConversation` 调用：短暂持 `ffiGate`；epoch/ffi 失效 → Aborted。
-     *
-     * `AuthRequired`（含防御性 Protocol 401）在锁内走既有状态/事件路径（置 LoggedOut/OFFLINE/
-     * auto_login_allowed=false、清补拉队列）；其余错误映射为 [CoreFailure] 返回给重试分类。
-     */
-    private suspend fun backfillCall(
-        epoch: Long,
-        request: PendingBackfill,
-    ): BackfillCallOutcome = ffiGate.withLock {
-        withContext(dispatcher) {
-            if (epoch != backfillEpoch) return@withContext BackfillCallOutcome.Aborted
-            val core = ffi ?: return@withContext BackfillCallOutcome.Aborted
+        ffi?.let { core ->
             try {
-                val result = core.backfillConversation(
-                    conversationId = request.conversationId,
-                    afterSeq = request.afterSeq,
-                    untilSeq = request.untilSeq,
-                    limit = backfillLimit,
-                )
-                BackfillCallOutcome.Success(result)
+                core.syncSchedulerReset()
+            } catch (e: FfiException) {
+                BridgeLog.warn("sync", "scheduler reset failed: ${e.toCoreFailure().code}")
+            } catch (e: Throwable) {
+                BridgeLog.warn("sync", "scheduler reset failed: ${e.javaClass.simpleName}")
+            }
+        }
+        while (syncSignal.tryReceive().isSuccess) {
+            // 丢弃旧会话的唤醒；新的 trigger/login 会再 signal。
+        }
+        while (syncHintChannel.tryReceive().isSuccess) {
+            // 旧会话的 hints 一并丢弃（scheduler reset 已清 hints）。
+        }
+        lifecycleEpoch += 1
+        // FFI19 A-2：会话生命周期变化（start/login/logout/wipe/configure/stop/AuthRequired）令在飞 context 结果失效。
+        contextEpoch += 1
+        for (download in activeDownloads.toList()) download.cancel()
+    }
+
+    /**
+     * 仅在 ffiGate 内调用：销毁当前 FfiCore，或当有 context 无门 IO 尚在飞时延迟到 [activeContextReads]==0
+     * （由 readMessageContext 的 finally 统一 destroy）。避免 stop/restart 立即 destroy 导致旧 context 调用 UAF。
+     */
+    private fun destroyCoreLocked(core: FfiCoreHandle) {
+        if (activeContextReads > 0) {
+            retiredContextCores += core
+            return
+        }
+        runCatching { core.destroy() }.onFailure {
+            BridgeLog.warn("client", "destroy failed: ${it.javaClass.simpleName}")
+        }
+    }
+
+    private fun signalSyncMaintenance() {
+        syncSignal.trySend(Unit)
+    }
+
+    private fun wakeSyncMaintenanceLocked() {
+        syncSignal.trySend(Unit)
+    }
+
+    /** 在 ffiGate 内按调用顺序转发全部待发 hints（离线/未认证也可送达 core，由 core 保存）。 */
+    private fun drainSyncHintsLocked(core: FfiCoreHandle) {
+        while (true) {
+            val hint = syncHintChannel.tryReceive().getOrNull() ?: break
+            try {
+                core.syncSchedulerHintWarmStart(hint.first, hint.second)
+            } catch (e: FfiException) {
+                BridgeLog.warn("sync", "hint_warm_start failed: ${e.toCoreFailure().code}")
+            } catch (e: Throwable) {
+                BridgeLog.warn("sync", "hint_warm_start failed: ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** worker 收到 wake 后先 drain hints（即使 offline/未认证）；有 ffi 才转发。 */
+    private suspend fun drainSyncHints() {
+        if (syncHintChannel.isEmpty) return
+        try {
+            ffiGate.withLock {
+                withContext(dispatcher) {
+                    val core = ffi
+                    if (core != null) drainSyncHintsLocked(core)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            BridgeLog.warn("sync", "hint drain failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /** host 只在本机已认证且在线的窗口消费 next/wake/action；离线不调用 next。 */
+    private fun canConsumeSyncScheduler(): Boolean =
+        ffi != null && _sessionState.value is SessionState.Authenticated && _connectionPhase.value.isOnline
+
+    /** 重新读取 core 的 pendingWarmStarts 并完整替换 scheduler candidates（失败保留旧状态，不用旧快照伪造）。 */
+    private suspend fun refreshWarmCandidatesLocked(core: FfiCoreHandle): Boolean = try {
+        val pending = core.pendingWarmStarts().map { it.toBridge() }
+        core.syncSchedulerUpdateWarmCandidates(pending)
+        true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: FfiException) {
+        BridgeLog.warn("sync", "pendingWarmStarts failed: ${e.toCoreFailure().code}")
+        false
+    } catch (e: Throwable) {
+        BridgeLog.warn("sync", "pendingWarmStarts failed: ${e.javaClass.simpleName}")
+        false
+    }
+
+    private fun syncSchedulerOnTriggerLocked(core: FfiCoreHandle, trigger: SyncSchedulerTrigger) {
+        try {
+            core.syncSchedulerOnTrigger(trigger)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FfiException) {
+            BridgeLog.warn("sync", "scheduler trigger failed: ${e.toCoreFailure().code}")
+        } catch (e: Throwable) {
+            BridgeLog.warn("sync", "scheduler trigger failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun startSyncMaintenanceLocked() {
+        if (syncJob?.isActive == true) return
+        syncJob = scope.launch(dispatcher) { syncMaintenanceLoop() }
+    }
+
+    /** 单 worker：阻塞等 signal；一次 wake 后连续消费可立即执行的 action，直到无 action 并设置 wake timer。 */
+    private suspend fun syncMaintenanceLoop() {
+        var waitForSignal = true
+        while (currentCoroutineContext().isActive) {
+            if (waitForSignal) {
+                syncSignal.receiveCatching().getOrNull() ?: break
+            }
+            waitForSignal = true
+            // hint 是独立于 next online gate 的输入：先按 FIFO 转发，再决定是否消费 next。
+            drainSyncHints()
+            var wakeAt: Long? = null
+            while (currentCoroutineContext().isActive) {
+                if (!canConsumeSyncScheduler()) {
+                    wakeAt = null
+                    break
+                }
+                val round = runSyncMaintenancePass()
+                if (round.executed) continue
+                wakeAt = round.wakeAtMs
+                break
+            }
+            if (!currentCoroutineContext().isActive) break
+            if (wakeAt == null || !canConsumeSyncScheduler()) continue
+            // wake_at 是 host 单调毫秒绝对时刻；可被新 trigger 提前打断。离线/未认证不消费 timer。
+            val waitMs = (wakeAt - monotonicMs()).coerceAtLeast(0L)
+            val signaled = if (waitMs == 0L) {
+                false
+            } else {
+                select<Boolean> {
+                    syncSignal.onReceive { true }
+                    onTimeout(waitMs) { false }
+                }
+            }
+            // 无论 timeout（timer 到点）还是 select 消费了一个 signal，都已经获得立即处理机会：
+            // 必须直接复用该机会重新 next，不能 signaled=true 时又回 receive 等下一个信号
+            // （否则 report 的 pending self-wake 会吞掉 timer，timer-only 永不触发）。
+            waitForSignal = false
+        }
+    }
+
+    /**
+     * 一轮：每次先 fresh 读 pendingWarmStarts → update candidates → next(now)。有 action 执行后 report，
+     * 返回 executed=true 让外层继续（report 后再次 refresh candidates 再 next）；无 action 返回 wakeAt。
+     */
+    private suspend fun runSyncMaintenancePass(): SyncMaintenanceRound {
+        if (!canConsumeSyncScheduler()) return SyncMaintenanceRound(false, null)
+        val snapshot = try {
+            ffiGate.withLock {
+                withContext(dispatcher) {
+                    val core = ffi ?: return@withContext SyncPollSnapshot(SyncSchedulerPoll(), lifecycleEpoch)
+                    // action 执行期间到达的 hint 在下一轮 next 前按 FIFO 先转发（优先级仍由 core 决定）。
+                    drainSyncHintsLocked(core)
+                    if (!canConsumeSyncScheduler()) {
+                        return@withContext SyncPollSnapshot(SyncSchedulerPoll(), lifecycleEpoch)
+                    }
+                    refreshWarmCandidatesLocked(core)
+                    val poll = core.syncSchedulerNext(monotonicMs())
+                    // 与 next 同一 ffiGate 临界区捕获生命周期代次，供 execute/report 复核。
+                    SyncPollSnapshot(poll, lifecycleEpoch)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FfiException) {
+            BridgeLog.warn("sync", "scheduler next failed: ${e.toCoreFailure().code}")
+            return SyncMaintenanceRound(false, null)
+        } catch (e: Throwable) {
+            BridgeLog.warn("sync", "scheduler next failed: ${e.javaClass.simpleName}")
+            return SyncMaintenanceRound(false, null)
+        }
+        val poll = snapshot.poll
+        val action = poll.action ?: return SyncMaintenanceRound(false, poll.wakeAtMs)
+        val workerJob = currentCoroutineContext()[Job]
+        // test seam：确定性构造 poll→reset→execute 窗口（正常 null）。
+        syncActionPolledForTest?.invoke(action)
+        val result = executeSyncAction(action, snapshot.lifecycleEpoch, workerJob)
+        if (result is SyncActionResult.Stale) {
+            // reset/job 换代的旧 action：不调 core、不 report；由新代次/下一 wake 继续。
+            return SyncMaintenanceRound(false, null)
+        }
+        reportSyncActionResult(action, result, snapshot.lifecycleEpoch, workerJob)
+        return SyncMaintenanceRound(true, null)
+    }
+
+    /**
+     * action executor：唯一自动调用旧 backfillConversation/warmStartConversation 的地方。
+     * 不经过 withFfi 的 AuthRequired 自动状态收尾（要在 report 得到 AuthRequired effect 后统一走 auth 路径）。
+     * 取消/失败一律包装成 result，由 report 的 NonCancellable 段收尾，保证活动 job 不被丢下。
+     */
+    private suspend fun executeSyncAction(
+        action: SyncSchedulerAction,
+        pollEpoch: Long,
+        workerJob: Job?,
+    ): SyncActionResult {
+        return try {
+            ffiGate.withLock {
+                withContext(dispatcher) {
+                    val core = ffi ?: return@withContext SyncActionResult.Stale
+                    // gate 内、调用 core 前复核：poll 之后可能已有 login/logout/wipe/configure/AuthRequired/stop
+                    // reset 了 scheduler（lifecycleEpoch++）或换掉 worker job。旧 action 绝不发 core 调用。
+                    // 注意：withContext 的 currentCoroutineContext()[Job] 可能是其内部 Job，不能用来比 workerJob；
+                    // 这里用 host 的 syncJob 字段身份 + lifecycleEpoch 复核。
+                    if (workerJob == null || lifecycleEpoch != pollEpoch || syncJob !== workerJob) {
+                        return@withContext SyncActionResult.Stale
+                    }
+                    if (!currentCoroutineContext().isActive) {
+                        return@withContext SyncActionResult.Cancelled
+                    }
+                    if (!canConsumeSyncScheduler()) {
+                        // 同代但 online/auth gate 在窗口内关闭：不执行旧 action；用 NotReady 事实释放 active
+                        // （backfill 静默 deferred / warm NotReady timer；Online 后 trigger 恢复）。
+                        return@withContext SyncActionResult.Failure(
+                            CoreFailure.NotReady("scheduler gate closed before action"),
+                        )
+                    }
+                    val outcome = try {
+                        when (action.kind) {
+                            SyncSchedulerKind.BACKFILL -> SyncActionResult.Backfill(
+                                core.backfillConversation(
+                                    action.conversationId,
+                                    action.afterSeq,
+                                    action.untilSeq,
+                                    action.limit.coerceAtLeast(0).toUInt(),
+                                ),
+                            )
+                            SyncSchedulerKind.WARM_START -> SyncActionResult.Warm(
+                                core.warmStartConversation(action.conversationId).toBridge(),
+                            )
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: FfiException) {
+                        val failure = e.toCoreFailure()
+                        // EX-2：Local(CRYPTO) 仍只禁用 auto-login（不登出/不 wipe/AuthRequired）；
+                        // scheduler 只拿到 OTHER facts，不负责此 host 持久化副作用。
+                        disableAutoLoginOnLocalCrypto(failure)
+                        SyncActionResult.Failure(failure)
+                    } catch (e: CoreException) {
+                        disableAutoLoginOnLocalCrypto(e.failure)
+                        SyncActionResult.Failure(e.failure)
+                    } catch (e: Throwable) {
+                        BridgeLog.warn("sync", "action execution failed: ${e.javaClass.simpleName}")
+                        SyncActionResult.Failure(CoreFailure.Internal("sync-action"))
+                    }
+                    // core 返回后再次复核（防御 call 返回边界的 reset/job 换代）：失效则与成功一样丢弃，不 report。
+                    if (lifecycleEpoch != pollEpoch || syncJob !== workerJob) {
+                        SyncActionResult.Stale
+                    } else {
+                        outcome
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            SyncActionResult.Cancelled
+        }
+    }
+
+    /** report（nowMs = action 返回后当前单调时间；取消也用 NonCancellable 完成）；effects→UI/auth，随后 refresh candidates。 */
+    private suspend fun reportSyncActionResult(
+        action: SyncSchedulerAction,
+        result: SyncActionResult,
+        pollEpoch: Long,
+        workerJob: Job?,
+    ) {
+        // 必须在进入 NonCancellable 之前取「调用 report 的 worker job」；NonCancellable 内 Job 元素是 NonCancellable，
+        // 不能拿它和 workerJob 比较（否则所有 report 都会被误判 stale）。
+        val reportingJob = currentCoroutineContext()[Job]
+        withContext(NonCancellable) {
+            // test seam：在 NonCancellable 段、取 ffiGate 之前（确定性复现旧 stop 持门等 join 死锁）。
+            syncReportBeforeGateForTest?.invoke()
+            try {
+                ffiGate.withLock {
+                    withContext(dispatcher) {
+                        val core = ffi ?: return@withContext
+                        // 若 action 返回后、report 取 gate 前发生 reset/login/logout 换代：旧 report 不得生效。
+                        if (workerJob == null || lifecycleEpoch != pollEpoch ||
+                            syncJob !== workerJob || reportingJob !== workerJob
+                        ) {
+                            return@withContext
+                        }
+                        val now = monotonicMs()
+                        val effects = when (result) {
+                            is SyncActionResult.Backfill -> core.syncSchedulerReportBackfill(
+                                action.jobId,
+                                now,
+                                result.result,
+                            )
+                            is SyncActionResult.Warm -> core.syncSchedulerReportWarm(
+                                action.jobId,
+                                now,
+                                result.outcome,
+                            )
+                            is SyncActionResult.Failure -> when (action.kind) {
+                                SyncSchedulerKind.BACKFILL -> core.syncSchedulerReportBackfillError(
+                                    action.jobId,
+                                    now,
+                                    result.failure.toSyncFailureFacts(),
+                                )
+                                SyncSchedulerKind.WARM_START -> core.syncSchedulerReportWarmError(
+                                    action.jobId,
+                                    now,
+                                    result.failure.toSyncFailureFacts(),
+                                )
+                            }
+                            SyncActionResult.Cancelled -> when (action.kind) {
+                                SyncSchedulerKind.BACKFILL -> core.syncSchedulerReportBackfillError(
+                                    action.jobId,
+                                    now,
+                                    CoreFailure.Cancelled.toSyncFailureFacts(),
+                                )
+                                SyncSchedulerKind.WARM_START -> core.syncSchedulerReportWarmError(
+                                    action.jobId,
+                                    now,
+                                    CoreFailure.Cancelled.toSyncFailureFacts(),
+                                )
+                            }
+                            SyncActionResult.Stale -> return@withContext
+                        }
+                        emitSyncEffects(
+                            effects = effects,
+                            warmOutcome = (result as? SyncActionResult.Warm)?.outcome,
+                            authFailure = (result as? SyncActionResult.Failure)?.failure,
+                        )
+                        // report 后立即刷新 candidates（即使后面 next 会再刷新一次）；不把 report 前旧快照回填。
+                        if (_sessionState.value is SessionState.Authenticated) {
+                            refreshWarmCandidatesLocked(core)
+                        }
+                        wakeSyncMaintenanceLocked()
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FfiException) {
-                val failure = e.toCoreFailure()
-                val authReason = authReasonOf(failure)
-                if (authReason != null) applyAuthRequiredLocked(authReason)
-                disableAutoLoginOnLocalCrypto(failure)
-                BackfillCallOutcome.Failure(failure)
-            } catch (e: CoreException) {
-                disableAutoLoginOnLocalCrypto(e.failure)
-                BackfillCallOutcome.Failure(e.failure)
+                BridgeLog.warn("sync", "scheduler report failed: ${e.toCoreFailure().code}")
             } catch (e: Throwable) {
-                BridgeLog.warn("backfill", "ffi call failed: ${e.javaClass.simpleName}")
-                BackfillCallOutcome.Failure(CoreFailure.Internal("ffi-call"))
+                BridgeLog.warn("sync", "scheduler report failed: ${e.javaClass.simpleName}")
             }
         }
     }
 
-    /**
-     * 可重试分类（D-BF7/§5.4）：Transport（retryable）、Backpressure、Protocol 429/5xx
-     * （或 core 标记 retryable）。401/AuthRequired、404/400、其它非重试错误不在此列。
-     */
-    private fun isRetryableBackfillFailure(failure: CoreFailure): Boolean = when (failure) {
-        // 契约/桌面同口径：Transport 一律可重试（不受 retryable 标志影响）。
-        is CoreFailure.Transport -> true
-        is CoreFailure.Backpressure -> true
-        is CoreFailure.Protocol ->
-            failure.retryable || failure.httpStatus == 429 || failure.httpStatus in 500..599
-        else -> false
-    }
-
-    /** 401/AuthRequired 的稳定 reason（含防御性 Protocol 401）；非认证错误返回 null。 */
-    private fun authReasonOf(failure: CoreFailure): String? = when (failure) {
-        is CoreFailure.AuthRequired -> failure.reason
-        is CoreFailure.Protocol ->
-            if (failure.httpStatus == 401) failure.code.ifBlank { "token_rejected" } else null
-        else -> null
-    }
-
-    private fun isBackfillEpochCurrent(epoch: Long): Boolean = epoch == backfillEpoch
-
-    // 这些 finish* 会读改 backfillQueue/backfillDeferred/activeBackfill。它们可能被事件泵、
-    // 下一次打开会话/wipe 的 clearBackfillStateLocked 并发调用，所以必须在 ffiGate 内整段完成。
-    // 返回 true 表示结果仍属于当前 epoch 且已应用；false 表示 epoch 已切换（不 emit 任何旧错误）。
-    private suspend fun finishBackfillSuccess(epoch: Long): Boolean = ffiGate.withLock {
-        if (epoch != backfillEpoch) return@withLock false
-        activeBackfill = null
-        true
-    }
-
-    private suspend fun finishBackfillFailure(
-        epoch: Long,
-        request: PendingBackfill,
-        defer: Boolean,
-    ): Boolean = ffiGate.withLock {
-        if (epoch != backfillEpoch) return@withLock false
-        activeBackfill = null
-        if (!defer) return@withLock true
-        // 若同会话已有新请求排队（active 期间合并入队），把剩余缺口并入队列继续处理；
-        // 否则进 deferred，等后续触发（online/SyncStateChanged/refresh/新缺口）。
-        val queued = backfillQueue[request.conversationId]
-        if (queued != null) {
-            backfillQueue[request.conversationId] = mergeBackfill(queued, request)
-        } else {
-            val existing = backfillDeferred[request.conversationId]
-            backfillDeferred[request.conversationId] =
-                if (existing != null) mergeBackfill(existing, request) else request
+    private suspend fun emitSyncEffects(
+        effects: List<SyncSchedulerEffect>,
+        warmOutcome: WarmStartOutcome?,
+        authFailure: CoreFailure?,
+    ) {
+        for (effect in effects) {
+            when (effect) {
+                is SyncSchedulerEffect.BackfillCompleted -> Unit
+                is SyncSchedulerEffect.BackfillDeferred -> when (effect.reason) {
+                    SyncBackfillDeferReason.RETRY_EXHAUSTED ->
+                        emitBackfillError("retry_exhausted:${effect.code ?: "unknown"}")
+                    SyncBackfillDeferReason.INCOMPLETE,
+                    SyncBackfillDeferReason.NO_PROGRESS -> emitBackfillError("incomplete")
+                    SyncBackfillDeferReason.NOT_READY,
+                    SyncBackfillDeferReason.CANCELLED -> Unit
+                }
+                is SyncSchedulerEffect.BackfillFailed -> {
+                    val fallback = if (effect.reason == SyncBackfillFailReason.NOT_FOUND) "not_found" else "fatal"
+                    emitBackfillError("failed:${effect.code ?: fallback}")
+                }
+                is SyncSchedulerEffect.WarmCompleted -> {
+                    val outcome = warmOutcome?.takeIf {
+                        !it.stale && it.conversationId == effect.conversationId
+                    } ?: WarmStartOutcome(
+                        conversationId = effect.conversationId,
+                        fetched = effect.fetched,
+                        applied = effect.applied,
+                        headSeq = null,
+                        lastSeq = effect.lastSeq,
+                        recvSeq = 0L,
+                        syncedSeq = 0L,
+                        localFloorSeq = 0L,
+                        stale = false,
+                    )
+                    _warmStartResults.tryEmit(outcome)
+                }
+                is SyncSchedulerEffect.WarmStale -> BridgeLog.warn(
+                    "warm",
+                    "stale conversation=${effect.conversationId} generation=${effect.generation}",
+                )
+                is SyncSchedulerEffect.WarmFailed -> BridgeLog.warn(
+                    "warm",
+                    "transient failed conversation=${effect.conversationId} " +
+                        "gen=${effect.generation} attempt=${effect.attempt} retry=${effect.retryAfterMs}ms code=${effect.code}",
+                )
+                is SyncSchedulerEffect.WarmTerminal -> BridgeLog.warn(
+                    "warm",
+                    "terminal conversation=${effect.conversationId} gen=${effect.generation} code=${effect.code}",
+                )
+                is SyncSchedulerEffect.AuthRequired -> {
+                    val reason = when (authFailure) {
+                        is CoreFailure.AuthRequired -> authFailure.reason
+                        null -> "auth_required"
+                        else -> authFailure.code
+                    }
+                    applyAuthRequiredLocked(reason)
+                }
+            }
         }
-        true
-    }
-
-    private suspend fun finishBackfillDiscard(epoch: Long): Boolean = ffiGate.withLock {
-        if (epoch != backfillEpoch) return@withLock false
-        activeBackfill = null
-        true
-    }
-
-    private suspend fun finishBackfillAbort(epoch: Long): Boolean = ffiGate.withLock {
-        if (epoch != backfillEpoch) return@withLock false
-        activeBackfill = null
-        true
-    }
-
-    private suspend fun finishBackfillAuthFailure(epoch: Long): Boolean = ffiGate.withLock {
-        // 正常已由 applyAuthRequiredLocked → clearBackfillStateLocked 清空并递增 epoch；
-        // 这里只兜底处理「认证失败但 epoch 未变」的异常路径。
-        if (epoch != backfillEpoch) return@withLock false
-        clearBackfillStateLocked()
-        true
     }
 
     private suspend fun emitBackfillError(detail: String) {
@@ -1685,6 +2055,11 @@ private fun FfiAttachmentProgress.toAttachmentDownloadProgress(): AttachmentDown
                                         _sessionState.value = next
                                         _events.emit(CoreEvent.SessionStateChanged(next))
                                     }
+                                    if (collectBackfill) {
+                                        // 事件路径只刷新 candidates + wake；reset/AuthSucceeded 由登录成功共享入口负责。
+                                        refreshWarmCandidatesLocked(core)
+                                        wakeSyncMaintenanceLocked()
+                                    }
                                 }
                             }
 
@@ -1702,9 +2077,26 @@ private fun FfiAttachmentProgress.toAttachmentDownloadProgress(): AttachmentDown
                         }
                     }
 
+                    // FFI19：pref 事件只做即时增量；顺序由 core 保证在本批 ConversationsChanged 之前。
+                    // 不 Reset、不清 H2 gate 去重/节流；不刷新 touched（下一条 ConversationsChanged 才重查快照）。
+                    is FfiEvent.ConversationPreferenceChanged -> {
+                        _events.emit(
+                            CoreEvent.ConversationPreferenceChanged(
+                                conversationId = event.conversationId,
+                                pinnedAt = event.pinnedAt,
+                                muted = event.muted,
+                            ),
+                        )
+                    }
+
                     is FfiEvent.ConversationsChanged -> {
                         val count = event.count.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
                         _events.emit(CoreEvent.ConversationsChanged(count))
+                        // 结构变更/warm 成功后的 ConversationsChanged 都是重新读 pending 的触发点。
+                        if (collectBackfill) {
+                            refreshWarmCandidatesLocked(core)
+                            wakeSyncMaintenanceLocked()
+                        }
                     }
 
                     is FfiEvent.MessageAppended -> {
@@ -1762,26 +2154,39 @@ private fun FfiAttachmentProgress.toAttachmentDownloadProgress(): AttachmentDown
                         }
                         if (phase.isOnline && _sessionState.value is SessionState.Authenticated) {
                             refreshRequested = true
-                            if (collectBackfill) promoteDeferredBackfillLocked()
+                            if (collectBackfill) {
+                                // 普通 trigger 顺序：fresh candidates → update → on_trigger → signal。
+                                refreshWarmCandidatesLocked(core)
+                                syncSchedulerOnTriggerLocked(core, SyncSchedulerTrigger.ONLINE)
+                                wakeSyncMaintenanceLocked()
+                            }
+                        } else if (collectBackfill && !phase.isOnline) {
+                            // 离线/终端：只关 scheduler online gate；不清 queue/deferred，不 promote。
+                            syncSchedulerOnTriggerLocked(core, SyncSchedulerTrigger.OFFLINE)
                         }
                     }
 
                     is FfiEvent.SyncStateChanged -> {
                         if (_sessionState.value is SessionState.Authenticated) {
                             refreshRequested = true
-                            if (collectBackfill) promoteDeferredBackfillLocked()
+                            if (collectBackfill) {
+                                refreshWarmCandidatesLocked(core)
+                                syncSchedulerOnTriggerLocked(core, SyncSchedulerTrigger.SYNC_STATE_CHANGED)
+                                wakeSyncMaintenanceLocked()
+                            }
                         }
                     }
 
                     is FfiEvent.BackfillNeeded -> {
                         if (collectBackfill) {
-                            enqueueBackfillLocked(
-                                PendingBackfill(
-                                    conversationId = event.conversationId,
-                                    afterSeq = event.afterSeq,
-                                    untilSeq = event.untilSeq,
-                                ),
+                            // 不再有 host queue/merge：仅把 gap 交给 FFI17 scheduler；
+                            // worker 会在下一次 next 前 refresh candidates 并取 action。
+                            core.syncSchedulerEnqueueBackfill(
+                                event.conversationId,
+                                event.afterSeq,
+                                event.untilSeq,
                             )
+                            wakeSyncMaintenanceLocked()
                         } else {
                             // start/stop/configure/wipe 的排空路径不启动补拉（避免会话切换/停止中途发包）。
                             BridgeLog.warn("events", "BackfillNeeded ignored during drain")
@@ -1821,6 +2226,10 @@ private fun FfiAttachmentProgress.toAttachmentDownloadProgress(): AttachmentDown
                         _events.emit(CoreEvent.MomentDeleted(event.momentId))
                     }
 
+                    is FfiEvent.AttachmentUploadUpdated -> {
+                        _events.emit(CoreEvent.AttachmentUploadUpdated(event.upload.toBridge()))
+                    }
+
                     is FfiEvent.Error -> {
                         _events.emit(CoreEvent.Error(event.scope, event.message))
                     }
@@ -1850,12 +2259,19 @@ private fun FfiAttachmentProgress.toAttachmentDownloadProgress(): AttachmentDown
         }
 
         // 批末合成：touched 中每个会话一条 ConversationChanged（首次出现顺序；一次 conversations 查询）。
+        // H4：同批末尾再发一次 ConversationsChanged，强制 ConversationsViewModel 重新取 core 完整
+        // canonical 有序快照（pinned_at/lastMessageAt/hidden 变化的顺序只能由 core 给）；host 不重排。
         if (touched.isNotEmpty() && _sessionState.value is SessionState.Authenticated) {
             try {
                 val byId = core.conversations(200u).associateBy { it.conversationId }
+                var emittedConversationChanges = 0
                 for (conversationId in touched) {
                     val summary = byId[conversationId] ?: continue
                     _events.emit(CoreEvent.ConversationChanged(summary.toBridge()))
+                    emittedConversationChanges += 1
+                }
+                if (emittedConversationChanges > 0) {
+                    _events.emit(CoreEvent.ConversationsChanged(byId.size))
                 }
             } catch (e: CancellationException) {
                 throw e

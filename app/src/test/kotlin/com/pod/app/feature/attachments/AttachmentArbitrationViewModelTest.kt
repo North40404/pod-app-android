@@ -1,5 +1,7 @@
 package com.pod.app.feature.attachments
 
+import com.pod.app.bridge.AttachmentDownloadClass
+import com.pod.app.bridge.AttachmentDownloadOrigin
 import com.pod.app.bridge.CoreFailure
 import com.pod.app.bridge.FakePodCoreClient
 import com.pod.app.bridge.FakePodCoreConfig
@@ -74,17 +76,21 @@ class AttachmentArbitrationViewModelTest {
 
         viewModel.onAttachmentPreviewClick(attachment)
         assertTrue(viewModel.state.value.reader?.content is AttachmentReaderContent.Loading)
-        assertEquals(1, client.attachmentDownloadHandles.size, "预览必须复用文件卡正在进行的同一传输")
-        assertEquals(1, client.attachmentDownloadCalls.size, "不得为同 fileId 再下一份")
+        assertEquals(2, client.attachmentDownloadHandles.size, "预览仍向 core 登记第二个 Interactive 订阅；UI 共享同一 attempt")
+        assertEquals(2, client.attachmentDownloadCalls.size, "class/origin 订阅各登记一次，网络 single-flight 由 core 做")
+        assertEquals(AttachmentDownloadClass.CHAT_ATTACH, client.attachmentDownloadStartCalls[0].downloadClass)
+        assertEquals(AttachmentDownloadOrigin.EXPLICIT, client.attachmentDownloadStartCalls[0].origin)
+        assertEquals(AttachmentDownloadClass.INTERACTIVE, client.attachmentDownloadStartCalls[1].downloadClass)
+        assertEquals(AttachmentDownloadOrigin.EXPLICIT, client.attachmentDownloadStartCalls[1].origin)
 
         gate.complete(Unit)
         val state = awaitAttachmentState(viewModel) { it.reader?.content is AttachmentReaderContent.Ready }
         assertEquals(AttachmentTransfer.READY, state.stateOf(attachment.fileId).transfer)
         assertTrue((state.reader?.content as AttachmentReaderContent.Ready).text.contains(attachment.fileId))
         assertNull(state.fileActions, "文件卡下载完成不得把动作弹窗压到已打开的阅读器上")
-        assertEquals(1, client.attachmentDownloadHandles.size)
-        assertEquals(1, client.attachmentDownloadHandles.single().awaitResultCalls)
-        assertEquals(0, client.attachmentDownloadHandles.single().cancelCalls)
+        assertEquals(2, client.attachmentDownloadHandles.size)
+        assertEquals(2, client.attachmentDownloadHandles.sumOf { it.awaitResultCalls })
+        assertEquals(0, client.attachmentDownloadHandles.sumOf { it.cancelCalls })
         assertTrue(File(cacheDir, attachment.fileId).isFile)
 
         viewModel.onCloseReader()
@@ -101,11 +107,14 @@ class AttachmentArbitrationViewModelTest {
         viewModel.onAttachmentPreviewClick(attachment)
         assertTrue(viewModel.state.value.reader?.content is AttachmentReaderContent.Loading)
         assertTrue(viewModel.state.value.files.isEmpty(), "预览单独加载仍不得写文件卡状态")
-        val handle = client.attachmentDownloadHandles.single()
+        val previewHandle = client.attachmentDownloadHandles.single()
+        assertEquals(AttachmentDownloadClass.INTERACTIVE, client.attachmentDownloadStartCalls[0].downloadClass)
 
         viewModel.onAttachmentClick(attachment)
         assertEquals(AttachmentTransfer.DOWNLOADING, viewModel.state.value.stateOf(attachment.fileId).transfer)
-        assertEquals(1, client.attachmentDownloadHandles.size, "点下载只能订阅预览已发起的传输")
+        assertEquals(2, client.attachmentDownloadHandles.size, "点下载仍向 core 登记 ChatAttach 订阅（同 key join/单飞）")
+        assertEquals(AttachmentDownloadClass.CHAT_ATTACH, client.attachmentDownloadStartCalls[1].downloadClass)
+        assertEquals(AttachmentDownloadOrigin.EXPLICIT, client.attachmentDownloadStartCalls[1].origin)
 
         gate.complete(Unit)
         val state = awaitAttachmentState(viewModel) {
@@ -113,8 +122,9 @@ class AttachmentArbitrationViewModelTest {
                 it.reader?.content is AttachmentReaderContent.Ready
         }
         assertNull(state.fileActions, "阅读器还开着时完成后不能弹动作弹窗")
-        assertEquals(1, client.attachmentDownloadHandles.size)
-        assertEquals(0, handle.cancelCalls)
+        assertEquals(2, client.attachmentDownloadHandles.size)
+        assertEquals(0, client.attachmentDownloadHandles.sumOf { it.cancelCalls })
+        assertEquals(0, previewHandle.cancelCalls)
 
         viewModel.onCloseReader()
         assertNull(viewModel.state.value.reader)
@@ -130,21 +140,29 @@ class AttachmentArbitrationViewModelTest {
         val attachment = textAttachment(fileId = "f".repeat(32), name = "keep-going.md")
         viewModel.onAttachmentPreviewClick(attachment)
         viewModel.onAttachmentClick(attachment)
-        val handle = client.attachmentDownloadHandles.single()
+        assertEquals(2, client.attachmentDownloadHandles.size)
+        val previewHandle = client.attachmentDownloadHandles[0]
+        val cardHandle = client.attachmentDownloadHandles[1]
+        assertEquals(AttachmentDownloadClass.INTERACTIVE, previewHandle.downloadClass)
+        assertEquals(AttachmentDownloadClass.CHAT_ATTACH, cardHandle.downloadClass)
 
         viewModel.onCloseReader()
         assertNull(viewModel.state.value.reader)
-        assertEquals(0, handle.cancelCalls, "预览关闭不能取消文件卡仍在等待的同一传输")
+        assertEquals(1, previewHandle.cancelCalls, "预览关闭只取消自己的 Interactive 订阅")
+        assertEquals(0, cardHandle.cancelCalls, "文件卡订阅仍存活，同 key 传输继续")
         assertEquals(AttachmentTransfer.DOWNLOADING, viewModel.state.value.stateOf(attachment.fileId).transfer)
 
         gate.complete(Unit)
         val state = awaitAttachmentState(viewModel) {
             it.stateOf(attachment.fileId).transfer == AttachmentTransfer.READY
         }
-        assertEquals(1, client.attachmentDownloadHandles.size)
+        assertEquals(2, client.attachmentDownloadHandles.size)
         assertTrue(File(cacheDir, attachment.fileId).isFile)
         assertNull(state.reader)
         assertEquals(attachment, state.fileActions, "用户在下载进行中关掉阅读器，完成后可按原下载请求弹动作")
+        assertEquals(1, client.attachmentDownloadAckCalls.size, "成功 CARD 订阅在 READY/fanout 后 ack 一次")
+        assertEquals(1, cardHandle.ackCalls)
+        assertEquals(0, previewHandle.ackCalls, "已取消的 preview 订阅不 ack")
     }
 
     @Test
@@ -174,15 +192,16 @@ class AttachmentArbitrationViewModelTest {
 
         viewModel.onAttachmentPreviewClick(attachment)
         viewModel.onAttachmentClick(attachment)
-        val handle = client.attachmentDownloadHandles.single()
+        assertEquals(2, client.attachmentDownloadHandles.size)
         assertTrue(viewModel.state.value.reader?.content is AttachmentReaderContent.Loading)
 
         viewModel.onCancelDownload(attachment.fileId)
 
         assertNull(viewModel.state.value.reader, "共享传输取消后预览等待者不能永远 Loading")
         assertEquals(AttachmentTransfer.IDLE, viewModel.state.value.stateOf(attachment.fileId).transfer)
-        assertEquals(1, handle.cancelCalls)
+        assertEquals(listOf(1, 1), client.attachmentDownloadHandles.map { it.cancelCalls }, "取消整个 UI attempt 会取消它的全部存活订阅")
         assertEquals(0, viewModel.state.value.files.values.count { it.transfer == AttachmentTransfer.FAILED })
+        assertTrue(client.attachmentDownloadAckCalls.isEmpty(), "取消不 ack")
         gate.complete(Unit)
         delay(20)
         assertFalse(File(cacheDir, attachment.fileId).exists())
@@ -273,12 +292,13 @@ class AttachmentArbitrationViewModelTest {
         viewModel.onAttachmentClick(attachment)
         viewModel.onAttachmentPreviewClick(attachment)
         assertTrue(viewModel.state.value.reader?.content is AttachmentReaderContent.Loading)
-        val handle = client.attachmentDownloadHandles.single()
+        assertEquals(2, client.attachmentDownloadHandles.size)
 
         viewModel.onConversationCleared()
 
         assertEquals(AttachmentUiState(), viewModel.state.value)
-        assertEquals(1, handle.cancelCalls)
+        assertEquals(listOf(1, 1), client.attachmentDownloadHandles.map { it.cancelCalls })
+        assertTrue(client.attachmentDownloadAckCalls.isEmpty(), "清空取消不 ack")
         gate.complete(Unit)
         delay(20)
         assertEquals(AttachmentUiState(), viewModel.state.value, "清空后迟到的成功/失败都不能回写或弹窗")

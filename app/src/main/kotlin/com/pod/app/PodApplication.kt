@@ -2,6 +2,8 @@ package com.pod.app
 
 import android.app.Application
 import com.pod.app.bridge.AppContainer
+import com.pod.app.feature.attachments.outgoing.cleanupStaleStagingFiles
+import com.pod.app.feature.attachments.outgoing.outgoingStagingDir
 import com.pod.app.perf.PerfTrace
 import com.pod.app.platform.AppContainerFactory
 import java.io.File
@@ -27,6 +29,15 @@ class PodApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainerFactory.create(this)
+        // 附件发送 staging 残留清理（T6）：app 私有 cache/outgoing-upload 下 >24h 的 .part 在启动时后台删除；
+        // 不恢复待发区（进程被杀即丢），未发送 pending 由服务端 TTL 回收。
+        Thread({
+            try {
+                cleanupStaleStagingFiles(outgoingStagingDir(filesDir), System.currentTimeMillis())
+            } catch (_: Exception) {
+                // 启动清理 best-effort，不影响 app 启动。
+            }
+        }, "pod-outgoing-staging-cleanup").start()
         if (BuildConfig.DEBUG) {
             // 真机延迟探针只在 debug 构建落盘，便于 adb run-as 读取；release 不初始化。
             PerfTrace.init(File(filesDir, "perf.log"))

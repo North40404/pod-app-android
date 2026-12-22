@@ -6,6 +6,8 @@
     <string name="shell_start_failed_detail">客户端启动失败（%1$s），请重试。</string>
     <string name="shell_retry">重试</string>
     <string name="shell_auto_login_failed">自动登录失败：%1$s</string>
+    <string name="shell_auto_login_retry">重试自动登录</string>
+    <string name="shell_auto_login_retrying">正在重试…</string>
     <string name="shell_got_it">知道了</string>
     <!-- 根级一次性提示：原因来自 CoreEvent.AuthRequired(reason) 的 authMessage 映射 -->
     <string name="shell_auth_notice">登录状态已失效：%1$s</string>

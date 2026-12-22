@@ -23,7 +23,21 @@ data class ConversationsUiState(
     val conversations: List<ConversationSummary> = emptyList(),
     val refreshing: Boolean = false,
     val error: UiError? = null,
+    /** 非空时展示「发起群聊」对话框（名字 + 自己的 agent 多选，可空）。 */
+    val groupCreate: GroupCreateUiState? = null,
 ) {
     /** 列表总未读（标题角标）。 */
     val totalUnread: Int get() = ConversationsLogic.totalUnread(conversations)
+}
+
+/** 会话页一次性事件（导航由 Route/Screen 处理，ViewModel 不持有 NavController）。 */
+sealed interface ConversationsEvent {
+    /**
+     * 建群成功：打开 core 返回的新群聊/已有群聊 id。
+     * [titleHint] 来自返回的 ConversationSummary.title（首帧预填），可为 null。
+     */
+    data class OpenConversation(
+        val conversationId: String,
+        val titleHint: String? = null,
+    ) : ConversationsEvent
 }

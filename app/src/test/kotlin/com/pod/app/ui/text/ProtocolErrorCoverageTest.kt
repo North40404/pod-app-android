@@ -46,6 +46,8 @@ class ProtocolErrorCoverageTest {
             CoreErrorCodes.INVALID_VISIBILITY,
             CoreErrorCodes.AGENT_NOT_FOUND,
             CoreErrorCodes.AGENT_LIMIT_REACHED,
+            // 新增于用户资料/头像：由 profile/contacts 页面显式映射，其它三面走各自兜底。
+            CoreErrorCodes.INVALID_AVATAR,
         )
         assertEquals(declaredFallback, unresolved, "未见任何 mapper 显式处理的 code 必须显式声明 fallback")
     }

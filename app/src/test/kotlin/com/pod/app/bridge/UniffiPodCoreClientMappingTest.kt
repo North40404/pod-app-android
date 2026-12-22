@@ -429,9 +429,18 @@ class UniffiPodCoreClientMappingTest {
             val updated = h.client.updateAgent("a9", name = "改名助手", visibility = null)
             assertEquals("改名助手", updated.name)
             assertEquals(
-                listOf<Triple<String, String?, String?>>(Triple("a9", "改名助手", null)),
+                listOf<Quad<String, String?, String?, String?>>(
+                    Quad("a9", "改名助手", null, null),
+                ),
                 h.handle.updateAgentCalls,
             )
+
+            val avatar = "data:image/jpeg;base64,AAAA"
+            h.handle.updateAgentResult = agentSummary(agentId = "a9", name = "改名助手", avatar = avatar)
+            val avatarUpdated = h.client.updateAgent("a9", avatar = avatar)
+            assertEquals(avatar, avatarUpdated.avatar)
+            val avatarCall: Quad<String, String?, String?, String?> = Quad("a9", null, avatar, null)
+            assertEquals(avatarCall, h.handle.updateAgentCalls.last())
 
             h.handle.ensureDmResult = "c-agent-9"
             assertEquals("c-agent-9", h.client.ensureDmAgentConversation("a9"))

@@ -48,7 +48,7 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 $rustDir = $PSScriptRoot
 $podAppAndroid = Split-Path -Parent $rustDir
 $projectDev = Split-Path -Parent $podAppAndroid
-$podCore = Join-Path $rustDir 'core'
+$podCore = Join-Path $projectDev 'pod-core'
 $podCoreManifest = Join-Path $podCore 'Cargo.toml'
 $globalConfig = Join-Path $rustDir 'uniffi-global.toml'
 

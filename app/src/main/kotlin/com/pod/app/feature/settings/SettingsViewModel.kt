@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.pod.app.R
+import com.pod.app.bridge.AttachmentCleanupScope
 import com.pod.app.bridge.CoreException
 import com.pod.app.bridge.CoreFailure
 import com.pod.app.bridge.ConversationSummary
@@ -98,6 +99,12 @@ class SettingsViewModel(
     /** 待批准列表刷新的单调版本号：退出/确认操作/新刷新会使其递增，用来丢弃迟到结果。 */
     private var pendingFetchEpoch: Long = 0L
 
+    /** 服务器附件 usage 读取代次：preview/cleanup 校准 usage 或会话结束时递增，旧读取不覆盖新值。 */
+    private var attachmentUsageEpoch: Long = 0L
+
+    /** 附件清理 preview/cleanup 弹窗代次：关闭/重新打开/成功后递增，晚到结果不写回新弹窗。 */
+    private var attachmentCleanupEpoch: Long = 0L
+
     /** 在途的待批准列表刷新（确认批准/拒绝前取消，避免旧列表回填已处理的请求）。 */
     private var pendingJob: Job? = null
 
@@ -141,8 +148,10 @@ class SettingsViewModel(
             podCore.sessionState.collect { session ->
                 val authenticated = session as? SessionState.Authenticated
                 if (authenticated == null) {
-                    // 会话结束：作废在途的待批准列表刷新，避免旧账号数据回填。
+                    // 会话结束：作废在途的待批准/usage/cleanup 请求，避免旧账号数据回填。
                     pendingFetchEpoch += 1
+                    attachmentUsageEpoch += 1
+                    attachmentCleanupEpoch += 1
                 }
                 _uiState.update { state ->
                     if (authenticated == null) {
@@ -168,6 +177,10 @@ class SettingsViewModel(
                             purging = false,
                             renameDialog = null,
                             clearAllChatsDialog = null,
+                            attachmentUsage = null,
+                            attachmentUsageLoading = false,
+                            attachmentUsageError = null,
+                            attachmentCleanupDialog = null,
                             notice = null,
                         )
                     } else {
@@ -181,6 +194,7 @@ class SettingsViewModel(
                 if (authenticated != null) {
                     refreshDevices()
                     refreshPending()
+                    refreshServerAttachmentUsage()
                 }
             }
         }
@@ -225,6 +239,7 @@ class SettingsViewModel(
     fun refreshAll() {
         refreshDevices()
         refreshPending()
+        refreshServerAttachmentUsage()
     }
 
     /**
@@ -911,6 +926,216 @@ class SettingsViewModel(
             }
         }
     }
+
+    // -----------------------------------------------------------------
+    // 服务器附件配额清理（task-64 / FFI interface 15）
+    // -----------------------------------------------------------------
+
+    /** 拉取/校准服务器附件 usage（GET /attachments/usage）；失败保留旧值并显示可重试错误。 */
+    fun refreshServerAttachmentUsage() {
+        val state = _uiState.value
+        if (state.attachmentUsageLoading) return
+        if (!state.isAuthenticated) return
+        val accountId = state.account?.accountId
+        val epoch = ++attachmentUsageEpoch
+        _uiState.update { it.copy(attachmentUsageLoading = true, attachmentUsageError = null) }
+        workScope.launch {
+            try {
+                val usage = podCore.refreshAttachmentUsage()
+                if (epoch != attachmentUsageEpoch) return@launch
+                if (accountId != _uiState.value.account?.accountId) return@launch
+                _uiState.update {
+                    it.copy(
+                        attachmentUsage = usage,
+                        attachmentUsageLoading = false,
+                        attachmentUsageError = null,
+                    )
+                }
+            } catch (e: CoreException) {
+                if (epoch != attachmentUsageEpoch) return@launch
+                if (accountId != _uiState.value.account?.accountId) return@launch
+                _uiState.update {
+                    it.copy(
+                        attachmentUsageLoading = false,
+                        attachmentUsageError = attachmentCleanupErrorMessage(e.failure),
+                    )
+                }
+            }
+        }
+    }
+
+    /** 点击「清理服务器附件…」：先展示 loading，再拉一次 server preview（不缓存、不自动刷新）。 */
+    fun openAttachmentCleanupDialog() {
+        val state = _uiState.value
+        if (!state.isAuthenticated || state.loggingOut || state.attachmentCleanupDialog != null) return
+        _uiState.update {
+            it.copy(
+                attachmentCleanupDialog = AttachmentCleanupDialogState(loading = true),
+                banner = null,
+            )
+        }
+        loadAttachmentCleanupPreview()
+    }
+
+    /** preview 失败后的重试（弹窗内「重试」）：保留当前 scope，重新 GET preview。 */
+    fun retryAttachmentCleanupPreview() {
+        val dialog = _uiState.value.attachmentCleanupDialog ?: return
+        if (dialog.loading || dialog.cleaning || dialog.confirmVisible || dialog.preview != null) return
+        loadAttachmentCleanupPreview()
+    }
+
+    /** 下拉切换清理范围：仅切换 preview 中对应 bucket（不重新请求/不自动清理）；刚清理失败后切换清掉旧 error。 */
+    fun selectAttachmentCleanupScope(scope: AttachmentCleanupScope) {
+        _uiState.update { state ->
+            val dialog = state.attachmentCleanupDialog ?: return@update state
+            if (dialog.loading || dialog.cleaning || dialog.confirmVisible || dialog.preview == null) {
+                return@update state
+            }
+            state.copy(attachmentCleanupDialog = dialog.copy(scope = scope, error = null))
+        }
+    }
+
+    /** 主按钮「清理…」：count>0 才进入普通二次确认；count=0 忽略（按钮禁用 + VM 兜底）。 */
+    fun requestAttachmentCleanupConfirm() {
+        _uiState.update { state ->
+            val dialog = state.attachmentCleanupDialog ?: return@update state
+            if (!dialog.canRequestCleanup) return@update state
+            state.copy(attachmentCleanupDialog = dialog.copy(confirmVisible = true, error = null))
+        }
+    }
+
+    /** 普通二次确认取消：回到清理弹窗，保持 scope/preview；不调用 core。 */
+    fun dismissAttachmentCleanupConfirm() {
+        _uiState.update { state ->
+            val dialog = state.attachmentCleanupDialog ?: return@update state
+            if (dialog.cleaning) return@update state
+            state.copy(attachmentCleanupDialog = dialog.copy(confirmVisible = false))
+        }
+    }
+
+    /** 确认清理（二次确认里的「确认清理」）：提交中忽略重复调用（防双击）；成功后关闭+notice+usage。 */
+    fun confirmAttachmentCleanup() {
+        val dialog = _uiState.value.attachmentCleanupDialog ?: return
+        if (!dialog.confirmVisible) return
+        submitAttachmentCleanup()
+    }
+
+    /** 清理失败后弹窗内「重试」：同 scope 直接重提交（不再走二次确认）；仍受 cleaning/count 守卫。 */
+    fun retryAttachmentCleanup() {
+        val dialog = _uiState.value.attachmentCleanupDialog ?: return
+        if (dialog.confirmVisible || dialog.error == null || dialog.preview == null) return
+        submitAttachmentCleanup()
+    }
+
+    /** 取消/关闭主弹窗（Esc/点击外部/取消）：不调用 core；提交中不可关闭。 */
+    fun dismissAttachmentCleanupDialog() {
+        val dialog = _uiState.value.attachmentCleanupDialog ?: return
+        if (dialog.cleaning) return
+        attachmentCleanupEpoch += 1
+        _uiState.update { it.copy(attachmentCleanupDialog = null) }
+    }
+
+    private fun loadAttachmentCleanupPreview() {
+        val state = _uiState.value
+        if (state.attachmentCleanupDialog == null) return
+        val accountId = state.account?.accountId ?: return
+        val epoch = ++attachmentCleanupEpoch
+        _uiState.update { current ->
+            val dialog = current.attachmentCleanupDialog ?: return@update current
+            current.copy(
+                attachmentCleanupDialog = dialog.copy(
+                    loading = true,
+                    preview = null,
+                    error = null,
+                    confirmVisible = false,
+                    cleaning = false,
+                ),
+            )
+        }
+        workScope.launch {
+            try {
+                val preview = podCore.attachmentCleanupPreview()
+                if (epoch != attachmentCleanupEpoch) return@launch
+                if (accountId != _uiState.value.account?.accountId) return@launch
+                // preview 的 usage 比页面此前缓存新：校准「已用/配额」；作废在途的 usage refresh。
+                attachmentUsageEpoch += 1
+                _uiState.update { current ->
+                    val dialog = current.attachmentCleanupDialog ?: return@update current
+                    current.copy(
+                        attachmentCleanupDialog = dialog.copy(loading = false, preview = preview, error = null),
+                        attachmentUsage = preview.usage,
+                        attachmentUsageLoading = false,
+                        attachmentUsageError = null,
+                    )
+                }
+            } catch (e: CoreException) {
+                if (epoch != attachmentCleanupEpoch) return@launch
+                if (accountId != _uiState.value.account?.accountId) return@launch
+                _uiState.update { current ->
+                    val dialog = current.attachmentCleanupDialog ?: return@update current
+                    current.copy(
+                        attachmentCleanupDialog = dialog.copy(
+                            loading = false,
+                            error = attachmentCleanupErrorMessage(e.failure),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun submitAttachmentCleanup() {
+        val state = _uiState.value
+        val dialog = state.attachmentCleanupDialog ?: return
+        if (!dialog.canRequestCleanup) return
+        val accountId = state.account?.accountId ?: return
+        val epoch = attachmentCleanupEpoch
+        _uiState.update { current ->
+            val active = current.attachmentCleanupDialog ?: return@update current
+            current.copy(attachmentCleanupDialog = active.copy(cleaning = true, error = null))
+        }
+        workScope.launch {
+            try {
+                val result = podCore.cleanupAttachments(dialog.scope.wire)
+                if (epoch != attachmentCleanupEpoch) return@launch
+                if (accountId != _uiState.value.account?.accountId) return@launch
+                // 成功提示使用响应 removedFiles/removedBytes；usage 用响应快照（可能含 pending，勿与 bucket 比）。
+                attachmentUsageEpoch += 1
+                attachmentCleanupEpoch += 1
+                val notice = uiText(
+                    R.string.settings_attachment_cleanup_done,
+                    result.removedFiles,
+                    formatAttachmentCleanupBytes(result.removedBytes),
+                )
+                _uiState.update { current ->
+                    current.copy(
+                        attachmentCleanupDialog = null,
+                        attachmentUsage = result.usage,
+                        attachmentUsageLoading = false,
+                        attachmentUsageError = null,
+                        notice = notice,
+                        banner = null,
+                    )
+                }
+            } catch (e: CoreException) {
+                if (epoch != attachmentCleanupEpoch) return@launch
+                if (accountId != _uiState.value.account?.accountId) return@launch
+                _uiState.update { current ->
+                    val active = current.attachmentCleanupDialog ?: return@update current
+                    current.copy(
+                        attachmentCleanupDialog = active.copy(
+                            cleaning = false,
+                            confirmVisible = false,
+                            error = attachmentCleanupErrorMessage(e.failure),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun attachmentCleanupErrorMessage(failure: CoreFailure): UiMessage =
+        failure.toSettingsMessage() ?: uiText(R.string.settings_attachment_cleanup_error_unknown)
 
     // -----------------------------------------------------------------
     // 服务器

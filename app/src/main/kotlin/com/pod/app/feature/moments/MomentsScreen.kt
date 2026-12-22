@@ -42,6 +42,7 @@ import com.pod.app.ui.accessibility.SemanticIds
 import com.pod.app.R
 import com.pod.app.bridge.Moment
 import com.pod.app.bridge.MomentAuthorKind
+import com.pod.app.ui.components.AvatarImage
 import com.pod.app.bridge.PodCoreClient
 import com.pod.app.ui.text.UiMessage
 import com.pod.app.ui.text.asString
@@ -293,21 +294,14 @@ private fun MomentCard(
 @Composable
 private fun AuthorAvatar(moment: Moment) {
     val fallbackLabel = stringResource(R.string.moments_avatar_fallback)
-    val label = moment.author.avatar?.takeIf { it.isNotBlank() }
-        ?: moment.author.name.take(1).ifEmpty { fallbackLabel }
-    Surface(
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.tertiaryContainer,
-        modifier = Modifier.size(PodSizes.avatarSmall),
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onTertiaryContainer,
-            )
-        }
-    }
+    AvatarImage(
+        avatar = moment.author.avatar,
+        fallbackName = moment.author.name.ifEmpty { fallbackLabel },
+        size = PodSizes.avatarSmall,
+        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+        textStyle = MaterialTheme.typography.titleSmall,
+    )
 }
 
 @Composable

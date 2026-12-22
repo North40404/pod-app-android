@@ -12,6 +12,8 @@ object PodCoreLimits {
     const val MAX_MOMENT_TEXT_CHARS = 4000
     const val MAX_AGENT_NAME_CHARS = 32
     const val DEFAULT_AGENT_VISIBILITY = "private"
+    /** 服务端 `avatar` 字段（data URL 原文）的字节硬上限。 */
+    const val MAX_AVATAR_DATA_URL_BYTES = 65_535
 }
 
 /** `clientMsgId` 生成器（1–64 个 `[A-Za-z0-9_-]`，满足 pod-core `ClientMsgId` 校验）。 */
@@ -130,6 +132,17 @@ interface PodCoreClient {
         newPassword: String,
     ): AuthSession
 
+    /**
+     * 更新当前登录账号的本人资料（`PATCH /auth/me`，FFI interface 10 引入，当前 interface 11）。
+     *
+     * - 两个字段都可选，但至少给一个；`null` 表示不修改。
+     * - `nickname` 非空：服务端 trim 后按 1–32 个 Unicode 码点且不含控制字符规范化；
+     * - `avatar`：`""` 清空头像；非空为 data URL 原文（服务端只做 ≤65535 字节长度校验）。
+     * - 成功返回服务端回填的新 [AccountInfo]，并同步当前 `sessionState` 的 account；
+     *   失败抛 [CoreException]，不改变本地已展示资料。
+     */
+    suspend fun updateProfile(nickname: String? = null, avatar: String? = null): AccountInfo
+
     /** 登出（清 token、保留设备密钥；网络失败也完成本地登出）。 */
     suspend fun logout()
 
@@ -244,10 +257,23 @@ interface PodCoreClient {
     /**
      * 含已隐藏会话的本地列表快照（只读本地；按 core 排序）。
      *
-     * 只用于「清空所有聊天记录」后逐会话 `report_read(last_seq)` 的上报目标查找；
-     * 普通 UI 列表仍用 [conversations]（不显示已隐藏会话）。
+     * 用途：「清空所有聊天记录」后逐会话 `report_read(last_seq)`；以及联系人页「群聊」栏
+     * 展示隐藏但仍活跃的群（配合 [conversations] 差集标「已隐藏」）。普通会话列表仍用
+     * [conversations]（不显示已隐藏会话）。
      */
     suspend fun conversationsIncludingHidden(
+        limit: Int = PodCoreLimits.MAX_PAGE_LIMIT,
+    ): List<ConversationSummary>
+
+    /**
+     * 网络刷新服务端会话列表（`GET /conversations`，core 落库并 emit `ConversationsChanged`）。
+     *
+     * 返回服务端当前活跃会话快照（含「本地隐藏但服务端仍活跃」的 group；不含已解散群）。
+     * 用于联系人页「群聊」栏的 active group 过滤：FFI 摘要不暴露 hidden 标记，本地
+     * `hidden_at` 也无法区分手动隐藏与已解散（两者都 hidden），必须借服务端活跃 group id。
+     * 失败按 [CoreException] 抛出，调用方可以保留上次 active 集合/降级，不阻塞本地目录。
+     */
+    suspend fun refreshConversations(
         limit: Int = PodCoreLimits.MAX_PAGE_LIMIT,
     ): List<ConversationSummary>
 
@@ -260,6 +286,16 @@ interface PodCoreClient {
 
     /** 恢复显示隐藏会话（从联系人再次打开时显式调用；新尾消息由 core 自动恢复）。 */
     suspend fun unhideConversation(conversationId: String)
+
+    /**
+     * FFI19 本地 pin setter：`pinned=true` 由 core 单调 token（已 pin 再 true 幂等不 bump）；
+     * 成功 core 发 [CoreEvent.ConversationPreferenceChanged] → [CoreEvent.ConversationsChanged]；不联网。
+     * `pod_system`/不存在会话 → NotFound；host 不得自行算 pinned_at。
+     */
+    suspend fun setConversationPinned(conversationId: String, pinned: Boolean, atMs: Long)
+
+    /** FFI19 本地 mute setter：成功 core 发 pref → ConversationsChanged；不联网、不清 unread。 */
+    suspend fun setConversationMuted(conversationId: String, muted: Boolean)
 
     /**
      * 清空本机某会话消息并返回删除条数；保留会话/lastSeq/readSeq/水位，服务端消息不动。
@@ -290,6 +326,86 @@ interface PodCoreClient {
         beforeSeq: Long,
         limit: Int = PodCoreLimits.MESSAGE_PAGE_SIZE,
     ): MessagePage
+
+    /**
+     * FFI19 只读 target-anchored 上下文窗口（引用 jump）：beforeSeq=T+1、afterSeq=T，≤2 次网络；
+     * **不写 DB、不改 recv/synced/window_state/floor、不进 H1 scheduler**；成功/普通失败零事件。
+     * 调用不得占用普通 ffiGate：实现走独立 messageContextGate + 无门 IO 两阶段（sync FFI）。
+     */
+    suspend fun readMessageContext(
+        conversationId: String,
+        targetMessageId: String,
+        targetSeq: Long,
+        limit: Int = PodCoreLimits.MESSAGE_PAGE_SIZE,
+    ): MessageContextWindow
+
+    // -----------------------------------------------------------------
+    // Sync window / warm-start / 显式远端更早历史（FFI interface 12）
+    // -----------------------------------------------------------------
+
+    /** core 窗口策略产生的待 warm-start 列表（只读本地；排序仅为 interface 返回顺序）。 */
+    suspend fun pendingWarmStarts(): List<PendingWarm>
+
+    /**
+     * 为一个 `warm_pending` 会话取最新窗口（core 负责 W/gap/水位）；成功后 core 发常规消息事件。
+     * 正常自动路径由 H1/FFI17 scheduler action 驱动；本方法保留为明确的手动/诊断 escape hatch，
+     * 直接调用不会通知 scheduler（混用前/后需 reset+trigger，见设计 §5.5），UI 不应在循环里直调。
+     */
+    suspend fun warmStartConversation(conversationId: String): WarmStartOutcome
+
+    /**
+     * host-only 的 warm 成功通知：scheduler action 的 `WarmCompleted`(stale=false) 或手动
+     * `warmStartConversation` 非 stale 成功时发出。已打开的聊天页收到本会话通知后必须重读
+     * `messagesLatest` 并用结果**替换** state.messages：
+     * core 已在 commit 中 DELETE 旧窗口并 emit 新窗口 replay 消息，不能继续 merge 留下旧岛。
+     * 不是 core 事件、不写水位、不替代 [events]；实现可用额外缓冲的非重放 SharedFlow。
+     */
+    val warmStartResults: Flow<WarmStartOutcome>
+
+    /**
+     * **显式**远端更早历史回源（`GET messages?beforeSeq`）；只应在用户上滑且本地小页用尽后调用。
+     * 返回的 [OlderHistoryOutcome.serverHasMore] 与本地 [MessagePage.hasMore] 独立，不可互写。
+     */
+    suspend fun loadOlderMessages(
+        conversationId: String,
+        beforeSeq: Long,
+        limit: Int = PodCoreLimits.MESSAGE_PAGE_SIZE,
+    ): OlderHistoryOutcome
+
+    /**
+     * UI → core 调度器的非持久优先级提示：最近打开/屏幕可见的会话优先 warm-start。
+     * [foreground] = true 表示当前打开的会话；传空串+true 清除前台。实现转发 FFI17
+     * `syncSchedulerHintWarmStart`（去重/上限/排序在 core）；不写水位。默认空实现。
+     */
+    fun hintWarmStartConversation(conversationId: String, foreground: Boolean = false) {}
+
+    // -----------------------------------------------------------------
+    // Group chat 管理（一期：本人 + 自己的 agents；FFI interface 13）
+    // 权限/校验/上限/归属都以 server/core 为准，host 不复制规则、不直接请求网络。
+    // 成功写回/事件由 core 发既有 ConversationsChanged；返回的 ConversationSummary 是单一 DTO 快照。
+    // -----------------------------------------------------------------
+
+    /** 建群：owner 自动为当前账号；[agentIds] 可空；[settings] null 由 server 用默认值。 */
+    suspend fun createGroup(
+        name: String,
+        agentIds: List<String> = emptyList(),
+        settings: GroupSettingsPatch? = null,
+    ): ConversationSummary
+
+    /** owner 改群名；返回 core 写回后的最新会话快照。 */
+    suspend fun renameGroup(groupId: String, name: String): ConversationSummary
+
+    /** owner 改群设置（patch 只含可改两项；不发送 maxMembers）。返回 server 的完整 settings 快照。 */
+    suspend fun updateGroupSettings(groupId: String, patch: GroupSettingsPatch): GroupSettings
+
+    /** owner 邀请自己的 agent 入群；返回最新会话快照。 */
+    suspend fun addGroupAgent(groupId: String, agentId: String): ConversationSummary
+
+    /** owner 移除成员（一期只需 memberKind=agent；[memberKind] 原样传 FFI 的 wire 字符串）。 */
+    suspend fun removeGroupMember(groupId: String, memberKind: String, memberId: String): ConversationSummary
+
+    /** owner 解散群聊；成功后 core 隐藏本地会话、清窗口并 emit ConversationsChanged。 */
+    suspend fun dissolveGroup(groupId: String)
 
     /**
      * 发送文本（乐观追加 + 服务端结算）。
@@ -323,8 +439,8 @@ interface PodCoreClient {
      *
      * - `fileId` 为 32 位小写 hex；`destPath` 由宿主提供，**父目录必须已存在**（本方法不创建目录）；
      *   FFI 只在成功后落盘（临时文件 → rename），失败不留半成品。
-     * - **不占 `ffiGate`**（M4 §2.2）：下载走独立 `downloadGate`，进行中事件泵（`pollEvents`）、
-     *   发送文本、刷新、backfill 等其它命令照常执行；下载完成后的状态收尾才短暂拿回 `ffiGate`。
+     * - **不占 `ffiGate`**（M4 §2.2）：下载由 core FFI16 DownloadManager scheduler 调度；waitResult 在独立 IO 线程，
+     *   进行中事件泵（`pollEvents`）、发送文本、刷新、backfill 等其它命令照常执行。原 Kotlin `downloadGate` 已删除。
      * - 下载期间若会话已切换（登出/换服/重新登录/wipe/stop/AuthRequired），旧结果作废并抛
      *   [CoreFailure.Cancelled]、不修改新会话状态；epoch 切换会取消活跃下载。最终代次校验与 commit
      *   在会话锁内线性化：切换先于 commit → 不提交文件；commit 已成功后才切换 → 文件已合法提交，
@@ -337,22 +453,36 @@ interface PodCoreClient {
     suspend fun downloadAttachment(fileId: String, destPath: String): Long
 
     /**
-     * 开始一次可读进度、可取消的附件下载（FFI interface 9），立即返回句柄，不等待下载完成。
+     * 开始一次可读进度、可取消的附件下载（FFI interface 16；初版 interface 9 的 additive 扩展），
+     * 立即返回句柄，不等待下载完成。
      *
-     * - 与 [downloadAttachment] 同一套前置校验/错误形态与独立 `downloadGate` 串行通道（**不占 `ffiGate`**，
-     *   排队/等待期间事件泵、发送文本、刷新、backfill 照常）；`destPath` 的父目录仍由宿主先创建。
-     * - 句柄的 [AttachmentDownload.progress] 随时可读（线程安全快照，`total == null` 表示未知）；
-     *   [AttachmentDownload.cancel] 幂等、任意线程可调；[AttachmentDownload.awaitResult] 挂起等待最终字节数，
+     * - [downloadClass] 决定调度预算（Interactive 16 / ChatAttach 32 / DriveBulk 16）；[origin] 区分用户显式操作
+     *   与可见图片自动加载（仅 Interactive 允许 AUTO_PREFETCH，水位 8、不报错）。默认参数保持旧调用语义
+     *   （CHAT_ATTACH + EXPLICIT，旧 `start_attachment_download_to_path` 同口径）。
+     * - 调度与 single-flight 由 core FFI DownloadManager 负责：同 fileId 的多次订阅只下一次网络；
+     *   本方法调用不再经过 Kotlin `downloadGate` 串行（**不占 `ffiGate`**；等待期间事件泵、发送、刷新照常）。
+     *   `destPath` 的父目录仍由宿主先创建。
+     * - **按订阅返回句柄**：显式队列满 → `CoreFailure.Backpressure`（可重试，UI 文案「下载队列已满，请稍后再试」）；
+     *   AutoPrefetch 超水位/队列满 → FFI 内部 deferred（返回挂起句柄，不报错）；deferred 上限溢出 → Backpressure，
+     *   自动调用方须静默 skip（不 Failed/不 notice）。同 key 高优订阅由 core 处理 promote；origin 固定首次来源，不升级。
+     * - 每个句柄对应一个 FFI subscription；[AttachmentDownload.cancel] 只取消本订阅（最后一个订阅者才真正
+     *   中止网络，同 fileId 多订阅共享一次 transfer/进度/结果）。句柄的 [AttachmentDownload.progress] 随时可读
+     *   （线程安全快照，`total == null` 表示未知）；[AttachmentDownload.awaitResult] 挂起等待最终字节数，
      *   在独立 IO 线程上调用 FFI `waitResult()`，不持有 `ffiGate`。
-     * - 排队期间取消或会话代次（[lifecycleEpoch]）已变 → 不触 FFI，等待抛 [CoreFailure.Cancelled]；
-     *   下载期间登出/换服/重新登录/wipe/stop → 先取消活跃句柄，旧结果作废为 [CoreFailure.Cancelled]，
+     * - 取消/登出/换服/重登/wipe/stop → 活跃句柄收到 cancel / 代次作废为 [CoreFailure.Cancelled]，
      *   不修改新会话状态；epoch 校验与 FFI start 同持 `ffiGate`；401 仅在代次未变时走既有认证失效收尾；
      *   其它失败形态与 [downloadAttachment] 相同。
      * - 取消在写盘提交前生效 → 不写目标、不留半成品；成功后的最终 `progress().received == awaitResult()`；
-     *   失败/取消/成功都会释放 `downloadGate` 并销毁 FFI 句柄（后台 task 不泄漏）。
+     *   成功订阅需宿主处理完成后 `AttachmentDownload.ackProcessed()`，ack 后才销毁 FFI 句柄；失败/取消立即销毁。
      * - 旧 [downloadAttachment] 保持无进度/无公开取消的界面语义，但内部委派本方法；同样受活跃取消与代次保护。
+     *   （原 `downloadGate` 已删除；并发/单飞/排队由 core DownloadManager + scheduler 负责。）
      */
-    suspend fun startAttachmentDownload(fileId: String, destPath: String): AttachmentDownload
+    suspend fun startAttachmentDownload(
+        fileId: String,
+        destPath: String,
+        downloadClass: AttachmentDownloadClass = AttachmentDownloadClass.CHAT_ATTACH,
+        origin: AttachmentDownloadOrigin = AttachmentDownloadOrigin.EXPLICIT,
+    ): AttachmentDownload
 
     // -----------------------------------------------------------------
     // 联系人 / agent
@@ -367,10 +497,15 @@ interface PodCoreClient {
         visibility: String = PodCoreLimits.DEFAULT_AGENT_VISIBILITY,
     ): AgentSummary
 
-    /** 编辑自有 agent（`name` / `visibility` 至少给一个；未知 agent 抛 `agent_not_found`）。 */
+    /**
+     * 编辑自有 agent（`name` / `avatar` / `visibility` 至少给一个；未知 agent 抛 `agent_not_found`）。
+     * `avatar == null` 不改，`""` 清空，非空为 data URL 原文；服务端按字节上限校验。
+     * 只能改本人创建的 agent。
+     */
     suspend fun updateAgent(
         agentId: String,
         name: String? = null,
+        avatar: String? = null,
         visibility: String? = null,
     ): AgentSummary
 
@@ -404,4 +539,75 @@ interface PodCoreClient {
 
     /** 删除本地动态（软删；不存在也视为成功，不抛错）。 */
     suspend fun deleteMoment(momentId: String)
+
+    // -----------------------------------------------------------------
+    // 附件上传（FFI interface 14；T6 Android）
+    // -----------------------------------------------------------------
+
+    /**
+     * 批量开始上传（原子预检；返回同序 queued 快照，后续进度经 [CoreEvent.AttachmentUploadUpdated]）。
+     * 队列满/批量过大时抛 [CoreFailure.Backpressure]（整批拒绝，不新增项）。
+     */
+    suspend fun startAttachmentUploads(requests: List<AttachmentUploadRequest>): List<AttachmentUploadView>
+
+    /** 取消/移除上传（幂等）：queued 零网络；uploading 取消；ready 进入 cancelled + best-effort DELETE。 */
+    suspend fun cancelAttachmentUpload(uploadId: Long)
+
+    /**
+     * 本地已把 draft 附件 consume 进发送消息（乐观行已建）后，释放 per-conv ≤10 草稿名额。
+     * 幂等、无网络、不 DELETE server pending；只移除 ready/failed/expired/cancelled 的 manager 项，
+     * queued/uploading 忽略（先 cancel）。失败消息重试仍用本地 row refs，不依赖 manager ready 项。
+     */
+    suspend fun releaseAttachmentUploadDrafts(conversationId: String, uploadIds: List<Long>)
+
+    /** 手动重试 failed 上传（复用同 upload_id；返回新状态快照）。 */
+    suspend fun retryAttachmentUpload(uploadId: Long): AttachmentUploadView
+
+    /**
+     * 带附件发送（chat id 引用；[attachments] 必须来自 Ready 上传的 200 快照，按选择顺序传入）。
+     * 旧 [sendText] 不变；空文本仅允许与附件一起发送。
+     */
+    suspend fun sendTextWithAttachments(
+        conversationId: String,
+        text: String,
+        clientMsgId: String,
+        replyToMessageId: String? = null,
+        attachments: List<AttachmentInfo>,
+    ): Message
+
+    /** 缓存的上传限制（无网络；fromServer=false 为协议默认兜底）。 */
+    suspend fun attachmentLimits(): AttachmentLimits
+
+    /** 刷新 /info 的 limits 并更新缓存（网络；失败由调用方按 [CoreException] 决定是否沿用默认）。 */
+    suspend fun refreshAttachmentLimits(): AttachmentLimits
+
+    /** 缓存的上传配额用量（无网络；默认 0）。 */
+    suspend fun attachmentUsage(): AttachmentUsage
+
+    /** 刷新 /attachments/usage 并更新缓存（网络）。 */
+    suspend fun refreshAttachmentUsage(): AttachmentUsage
+
+    // -----------------------------------------------------------------
+    // 服务器附件配额清理（FFI interface 15；task-64 Android UI）
+    // -----------------------------------------------------------------
+
+    /** 拉取服务器可清理附件 preview（server 权威分桶/字节/usage；客户端不做日期计算，不缓存）。 */
+    suspend fun attachmentCleanupPreview(): AttachmentCleanupPreview
+
+    /** 按 scope 执行服务器附件清理（older_than_7d / within_7d / all）；返回 removedFiles/removedBytes/usage。 */
+    suspend fun cleanupAttachments(scope: String): AttachmentCleanupResult
+
+    // -----------------------------------------------------------------
+    // H2 / FFI18 通知规则 NotificationGate
+    // -----------------------------------------------------------------
+
+    /**
+     * 唯一通知规则入口（core NotificationGate）：传入事件投影 + host flags + 单调 nowMs，
+     * 返回 None/Show/Cancel。Android host 不得本地判资格/去重/节流/拼文案；Reset 必须由事件流按序调用。
+     */
+    suspend fun notificationDispatch(
+        input: NotificationGateInput,
+        host: NotificationGateHost,
+        nowMs: Long,
+    ): NotificationGateAction
 }

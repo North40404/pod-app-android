@@ -115,12 +115,66 @@ class FakePodCoreClient(
     @Volatile
     var failNextRenameDevice: CoreFailure? = null
 
+    /** 测试钩子（用户资料）：下一次 `updateProfile` 失败（一次性；参数校验通过后消费）。 */
+    @Volatile
+    var failNextProfileUpdate: CoreFailure? = null
+
+    /** 测试钩子（warm-start）：下一次 `warmStartConversation` 失败（一次性）。 */
+    @Volatile
+    var failNextWarmStart: CoreFailure? = null
+
+    // ---- 会话增强（FFI19）：pin/mute setter 与只读 context jump ----
+    @Volatile var failNextSetConversationPinned: CoreFailure? = null
+    @Volatile var failNextSetConversationMuted: CoreFailure? = null
+    @Volatile var failNextReadMessageContext: CoreFailure? = null
+    /** 只让 after 阶段失败（before 仍成功 → host 应得到 targetFound=true/afterLoaded=false 的 partial）。 */
+    @Volatile var failReadMessageContextAfter: CoreFailure? = null
+    val setConversationPinnedCalls = CopyOnWriteArrayList<Triple<String, Boolean, Long>>()
+    val setConversationMutedCalls = CopyOnWriteArrayList<Pair<String, Boolean>>()
+    val readMessageContextCalls = CopyOnWriteArrayList<ContextReadCall>()
+    /** 可选脚本覆盖（测试 401/自定义窗口）；默认走 Fake 内存消息的 before/after 模拟。 */
+    var readMessageContextHandler: ((String, String, Long, Int) -> MessageContextWindow)? = null
+
+    /** 测试钩子（显式远端更早历史）：下一次 `loadOlderMessages` 失败（一次性）。 */
+    @Volatile
+    var failNextLoadOlder: CoreFailure? = null
+
+    // 群聊一期：一次性错误注入（UI 失败提示测试；正常路径校验/code 由 Fake 模拟 server 返回）。
+    @Volatile var failNextCreateGroup: CoreFailure? = null
+    @Volatile var failNextRenameGroup: CoreFailure? = null
+    @Volatile var failNextUpdateGroupSettings: CoreFailure? = null
+    @Volatile var failNextAddGroupAgent: CoreFailure? = null
+    @Volatile var failNextRemoveGroupMember: CoreFailure? = null
+    @Volatile var failNextDissolveGroup: CoreFailure? = null
+    /** 联系人页 active-group 服务端快照刷新失败注入（一次性；仅测降级）。 */
+    @Volatile var failNextRefreshConversations: CoreFailure? = null
+
+    /** 测试记录：refreshConversations 的 limit 请求参数。 */
+    val refreshConversationsCalls = CopyOnWriteArrayList<Int>()
+
+    /** Fake 的 warm_pending 窗口状态（测试用 seedWarmPendingForTest 注入；不模拟真实窗口策略）。 */
+    private val pendingWarmStore = LinkedHashMap<String, PendingWarm>()
+
+    /** Fake 群聊：g{n} 分配与已解散集合（dissolve 后群管理 API 一律 404 group_not_found）。 */
+    private var nextGroupId: Long = 1L
+    private val dissolvedGroupIds = mutableSetOf<String>()
+
+    /** 测试记录：warmStart / loadOlderMessages 的调用参数。 */
+    val warmStartCalls = CopyOnWriteArrayList<String>()
+    val loadOlderCalls = CopyOnWriteArrayList<Triple<String, Long, Int>>()
+
+    /** 测试记录：成功通过校验的 updateProfile 入参（nickname, avatar）；便于断言只提交改动字段。 */
+    val updateProfileCalls = CopyOnWriteArrayList<Pair<String?, String?>>()
+
     /** 测试钩子（M4）：下一次 `deleteAgent` 失败（一次性；启动/登录校验通过后消费）。 */
     @Volatile
     var failNextDeleteAgent: CoreFailure? = null
 
-    /** 测试钩子（ATT-1）：`downloadAttachment` 调用记录 `(fileId, destPath)`（含失败/挂起中的调用）。 */
+    /** 测试钩子（ATT-1）：`downloadAttachment` / `startAttachmentDownload` 调用记录 `(fileId, destPath)`。 */
     val attachmentDownloadCalls = CopyOnWriteArrayList<Pair<String, String>>()
+
+    /** 测试记录（FFI16 / task-71）：每次 `startAttachmentDownload` 的 class + origin（按调用顺序）。 */
+    val attachmentDownloadStartCalls = CopyOnWriteArrayList<AttachmentDownloadStartCall>()
 
     /**
      * 测试钩子（ATT-1）：非 null 时所有 `downloadAttachment` 在写文件前挂起等待它完成
@@ -135,12 +189,108 @@ class FakePodCoreClient(
     /** 测试钩子（附件取消）：生效的 cancel 调用记录（fileId；幂等重复调用只记一次）。 */
     val attachmentDownloadCancelCalls = CopyOnWriteArrayList<String>()
 
+    /** 测试记录（FFI16 ackProcessed）：各成功订阅确认处理完成的 fileId（按调用顺序；重复 ack 也记录）。 */
+    val attachmentDownloadAckCalls = CopyOnWriteArrayList<String>()
+
+    // ---- 附件上传（FFI14 / T6）：内存状态机 + 测试钩子 ----
+    private data class FakeUploadRecord(
+        val request: AttachmentUploadRequest,
+        val view: AttachmentUploadView,
+        /** 已由本地消费（mark_bound / 新 release_draft API）释放 per-conv 草稿名额，但保留 view 供审计。 */
+        val draftReleased: Boolean = false,
+    ) {
+        /**
+         * 与 FFI 修复后的 per-conv 草稿计数对齐：expired/cancelled/released 不计；failed 计。
+         * READY 按 expiresAt<=now 视为已过期（模拟 start_batch 入口 expire_due），不依赖 poll 事件。
+         */
+        fun countsTowardDraft(nowMs: Long): Boolean {
+            if (draftReleased) return false
+            return when (view.state) {
+                AttachmentUploadState.QUEUED,
+                AttachmentUploadState.UPLOADING,
+                AttachmentUploadState.FAILED,
+                -> true
+                AttachmentUploadState.READY -> view.expiresAtMs == null || view.expiresAtMs > nowMs
+                else -> false
+            }
+        }
+    }
+
+    private val fakeUploads = LinkedHashMap<Long, FakeUploadRecord>()
+    private var nextUploadId: Long = 1L
+
+    /** 测试记录：start/cancel/retry/send-with-attachments 的调用参数。 */
+    val attachmentUploadStartCalls = CopyOnWriteArrayList<List<AttachmentUploadRequest>>()
+    val attachmentUploadCancelCalls = CopyOnWriteArrayList<Long>()
+    val attachmentUploadRetryCalls = CopyOnWriteArrayList<Long>()
+    val attachmentUploadReleaseDraftCalls = CopyOnWriteArrayList<Pair<String, List<Long>>>()
+    val attachmentSendWithAttachmentsCalls = CopyOnWriteArrayList<List<AttachmentInfo>>()
+
+    /** 上传 limits/usage：默认协议兜底；测试可替换（例如压低 max/配额验证本地门）。 */
+    @Volatile
+    var attachmentLimitsForTest: AttachmentLimits = AttachmentLimits.Defaults
+
+    @Volatile
+    var attachmentUsageForTest: AttachmentUsage = AttachmentUsage(
+        usedBytes = 0L,
+        quotaBytes = AttachmentLimits.Defaults.attachmentQuotaBytes,
+        fileCount = 0L,
+    )
+
+    @Volatile
+    var failNextAttachmentUploadStart: CoreFailure? = null
+
+    @Volatile
+    var failNextAttachmentLimitsRefresh: CoreFailure? = null
+
+    @Volatile
+    var failNextAttachmentUsageRefresh: CoreFailure? = null
+
+    @Volatile
+    var failNextRetryAttachmentUpload: CoreFailure? = null
+
+    @Volatile
+    var failNextAttachmentSend: CoreFailure? = null
+
+    /** 上传队列容量（默认 20=ChatSend；测试可压低以模拟 Backpressure）。 */
+    @Volatile
+    var attachmentUploadQueueCapacity: Int = 20
+
+    var attachmentLimitsRefreshCalls: Int = 0
+        private set
+    var attachmentUsageRefreshCalls: Int = 0
+        private set
+
+    // ---- 服务器附件清理（FFI15 / task-64）：可配置 preview/result + 调用记录 ----
+    @Volatile
+    var attachmentCleanupPreviewForTest: AttachmentCleanupPreview? = null
+
+    @Volatile
+    var attachmentCleanupResultForTest: AttachmentCleanupResult? = null
+
+    @Volatile
+    var failNextAttachmentCleanupPreview: CoreFailure? = null
+
+    @Volatile
+    var failNextCleanupAttachments: CoreFailure? = null
+
+    var attachmentCleanupPreviewCalls: Int = 0
+        private set
+
+    val attachmentCleanupCalls = CopyOnWriteArrayList<String>()
+
     /** EX-5：Fake 记录的设备平台（`start()` 模拟宿主上送 `"android"`；`setDevicePlatform` 可覆写/测试）。 */
     @Volatile
     var devicePlatform: String? = null
 
     /** EX-5：`setDevicePlatform` 调用记录（`start()` 时也会记录一次 `"android"`）。 */
     val devicePlatformCalls = CopyOnWriteArrayList<String?>()
+
+    // ---- H2 / FFI18 NotificationGate：测试记录 + 可脚本化 handler（默认 None；规则归真实 core gate）----
+    val notificationDispatchCalls = CopyOnWriteArrayList<NotificationDispatchCall>()
+
+    @Volatile
+    var notificationDispatchHandler: ((NotificationGateInput, NotificationGateHost, Long) -> NotificationGateAction)? = null
 
     private val mutex = Mutex()
 
@@ -150,6 +300,10 @@ class FakePodCoreClient(
         extraBufferCapacity = 128,
     )
     override val events: Flow<CoreEvent> = _events.asSharedFlow()
+
+    // I-01：与真实 Uniffi 客户端一致，非 stale 的 warm 成功会通知已打开 ChatViewModel 重读窗口。
+    private val _warmStartResults = MutableSharedFlow<WarmStartOutcome>(extraBufferCapacity = 16)
+    override val warmStartResults: Flow<WarmStartOutcome> = _warmStartResults.asSharedFlow()
 
     private val _sessionState = MutableStateFlow<SessionState>(SessionState.LoggedOut)
     override val sessionState: StateFlow<SessionState> = _sessionState.asStateFlow()
@@ -168,6 +322,8 @@ class FakePodCoreClient(
     private val conversationStore = LinkedHashMap<String, ConversationSummary>()
     /** 软隐藏会话 id（仅本机列表状态；历史/未读/游标仍保留，对应 core `hidden_at IS NOT NULL`）。 */
     private val hiddenConversationIds = mutableSetOf<String>()
+    /** H4 fake 的 hidden_at 镜像（仅排序测试用；真实 hidden_at 由 core SQL 管）。 */
+    private val hiddenAtByConversation = mutableMapOf<String, Long>()
     private val messageStore = LinkedHashMap<String, MutableList<Message>>()
     private val lastSeqByConversation = mutableMapOf<String, Long>()
     private val agentStore = LinkedHashMap<String, AgentSummary>()
@@ -216,12 +372,28 @@ class FakePodCoreClient(
         emitAll(emitted)
     }
 
+    /** H2：记录 input/host/nowMs 并交测试 handler（默认 None；此 fake 不复制 NotificationGate 规则）。 */
+    override suspend fun notificationDispatch(
+        input: NotificationGateInput,
+        host: NotificationGateHost,
+        nowMs: Long,
+    ): NotificationGateAction {
+        notificationDispatchCalls += NotificationDispatchCall(input, host, nowMs)
+        return notificationDispatchHandler?.invoke(input, host, nowMs) ?: NotificationGateAction.None
+    }
+
+    /** 测试：把合成 CoreEvent 投进 Fake 本来的单一有序事件流（用于 A1 SessionStateChanged↔消息交错）。 */
+    suspend fun emitCoreEventForTest(event: CoreEvent) {
+        _events.emit(event)
+    }
+
     override suspend fun stop() {
         pause()
         val emitted: List<CoreEvent> = mutex.withLock {
             if (!running) return
             running = false
             authenticated = false
+            fakeUploads.clear()
             _sessionState.value = SessionState.LoggedOut
             _connectionPhase.value = ConnectionPhase.OFFLINE
             listOf(
@@ -244,6 +416,7 @@ class FakePodCoreClient(
             serverBaseUrl = normalized
             if (!authenticated) return@withLock emptyList()
             authenticated = false
+            fakeUploads.clear()
             _sessionState.value = SessionState.LoggedOut
             _connectionPhase.value = ConnectionPhase.OFFLINE
             listOf(
@@ -340,6 +513,7 @@ class FakePodCoreClient(
         val emitted: List<CoreEvent> = mutex.withLock {
             requireRunningLocked()
             authenticated = false
+            fakeUploads.clear()
             _sessionState.value = SessionState.LoggedOut
             _connectionPhase.value = ConnectionPhase.OFFLINE
             listOf(
@@ -356,6 +530,7 @@ class FakePodCoreClient(
             requireRunningLocked()
             conversationStore.clear()
             hiddenConversationIds.clear()
+            hiddenAtByConversation.clear()
             messageStore.clear()
             lastSeqByConversation.clear()
             agentStore.clear()
@@ -363,6 +538,7 @@ class FakePodCoreClient(
             pendingStore.clear()
             deviceStore.clear()
             enrollmentStore.clear()
+            fakeUploads.clear()
             authenticated = false
             _sessionState.value = SessionState.LoggedOut
             _connectionPhase.value = ConnectionPhase.OFFLINE
@@ -373,6 +549,41 @@ class FakePodCoreClient(
             )
         }
         emitAll(emitted)
+    }
+
+    override suspend fun updateProfile(nickname: String?, avatar: String?): AccountInfo {
+        pause()
+        if (nickname == null && avatar == null) {
+            throw protocol(400, CoreErrorCodes.INVALID_REQUEST, "至少提供昵称或头像")
+        }
+        val normalizedNickname = nickname?.let { raw ->
+            val trimmed = raw.trim()
+            val text = trimmed.ifEmpty { "Pod 用户" }
+            val chars = text.codePointCount(0, text.length)
+            if (chars > PodCoreLimits.MAX_AGENT_NAME_CHARS || text.any { it.isISOControl() }) {
+                throw protocol(400, CoreErrorCodes.INVALID_NICKNAME, "昵称应为 1–32 个字符且不含控制字符")
+            }
+            text
+        }
+        if (avatar != null && avatar.toByteArray(Charsets.UTF_8).size > PodCoreLimits.MAX_AVATAR_DATA_URL_BYTES) {
+            throw protocol(400, CoreErrorCodes.INVALID_AVATAR, "头像数据不能超过 65535 字节")
+        }
+        return mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            updateProfileCalls += nickname to avatar
+            failNextProfileUpdate?.let {
+                failNextProfileUpdate = null
+                throw CoreException(it)
+            }
+            val updated = account.copy(
+                nickname = normalizedNickname ?: account.nickname,
+                avatar = if (avatar != null) avatar.ifEmpty { null } else account.avatar,
+            )
+            account = updated
+            _sessionState.value = SessionState.Authenticated(updated, SEED_DEVICE_ID)
+            updated
+        }
     }
 
     // -----------------------------------------------------------------
@@ -682,12 +893,37 @@ class FakePodCoreClient(
         }
     }
 
+    /**
+     * 服务端活跃会话快照的 Fake：包含本地手动隐藏的活跃群，但排除已解散群（dissolved）；
+     * 与真实 core `refreshConversations` 一样成功后 emit ConversationsChanged。
+     */
+    override suspend fun refreshConversations(limit: Int): List<ConversationSummary> {
+        pause()
+        validateLimit(limit)
+        val step: Mutation<List<ConversationSummary>> = mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            failNextRefreshConversations?.let { failNextRefreshConversations = null; throw CoreException(it) }
+            refreshConversationsCalls += limit
+            val active = conversationStore.values
+                .asSequence()
+                .filterNot { it.conversationId in dissolvedGroupIds }
+                .sortedWith(canonicalConversationOrder())
+                .take(limit)
+                .toList()
+            Mutation(active, listOf(CoreEvent.ConversationsChanged(visibleConversationCountLocked())))
+        }
+        emitAll(step.events)
+        return step.result
+    }
+
     override suspend fun hideConversation(conversationId: String, atMs: Long) {
         pause()
         val emitted: List<CoreEvent> = mutex.withLock {
             requireRunningLocked()
             requireConversationLocked(conversationId)
             hiddenConversationIds += conversationId
+            hiddenAtByConversation[conversationId] = atMs
             listOf(CoreEvent.ConversationsChanged(visibleConversationCountLocked()))
         }
         emitAll(emitted)
@@ -699,10 +935,132 @@ class FakePodCoreClient(
             requireRunningLocked()
             requireConversationLocked(conversationId)
             hiddenConversationIds -= conversationId
+            hiddenAtByConversation.remove(conversationId)
             listOf(CoreEvent.ConversationsChanged(visibleConversationCountLocked()))
         }
         emitAll(emitted)
     }
+
+    /** H4b/FFI19：本地 pin setter 镜像（单调 token、已 pin true 幂等；事件 pref→ConversationsChanged）。 */
+    override suspend fun setConversationPinned(conversationId: String, pinned: Boolean, atMs: Long) {
+        pause()
+        setConversationPinnedCalls += Triple(conversationId, pinned, atMs)
+        val emitted: List<CoreEvent> = mutex.withLock {
+            requireRunningLocked()
+            failNextSetConversationPinned?.let { failNextSetConversationPinned = null; throw CoreException(it) }
+            val current = requireConversationLocked(conversationId)
+            val currentPinned = current.pinnedAt
+            val nextPinned = if (!pinned) {
+                null
+            } else if (currentPinned != null) {
+                currentPinned
+            } else {
+                val max = conversationStore.values.mapNotNull { it.pinnedAt }.maxOrNull()
+                val floor = atMs.coerceAtLeast(0L)
+                when {
+                    max == null -> floor
+                    max == Long.MAX_VALUE -> Long.MAX_VALUE
+                    else -> maxOf(floor, max + 1L)
+                }
+            }
+            val updated = if (nextPinned != currentPinned) {
+                current.copy(pinnedAt = nextPinned).also { conversationStore[conversationId] = it }
+            } else current
+            listOf(
+                CoreEvent.ConversationPreferenceChanged(
+                    conversationId = conversationId,
+                    pinnedAt = updated.pinnedAt,
+                    muted = updated.muted,
+                ),
+                CoreEvent.ConversationsChanged(visibleConversationCountLocked()),
+            )
+        }
+        emitAll(emitted)
+    }
+
+    /** FFI19：本地 mute setter 镜像（幂等；事件 pref→ConversationsChanged；不改 unread）。 */
+    override suspend fun setConversationMuted(conversationId: String, muted: Boolean) {
+        pause()
+        setConversationMutedCalls += conversationId to muted
+        val emitted: List<CoreEvent> = mutex.withLock {
+            requireRunningLocked()
+            failNextSetConversationMuted?.let { failNextSetConversationMuted = null; throw CoreException(it) }
+            val current = requireConversationLocked(conversationId)
+            val updated = if (current.muted != muted) {
+                current.copy(muted = muted).also { conversationStore[conversationId] = it }
+            } else current
+            listOf(
+                CoreEvent.ConversationPreferenceChanged(
+                    conversationId = conversationId,
+                    pinnedAt = updated.pinnedAt,
+                    muted = updated.muted,
+                ),
+                CoreEvent.ConversationsChanged(visibleConversationCountLocked()),
+            )
+        }
+        emitAll(emitted)
+    }
+
+    /**
+     * FFI19 Fake 只读 target-anchored context 镜像：beforeSeq=T+1（前页含 target）+ afterSeq=T（后页），
+     * 不写 DB/不产生事件；支持 handler/failure 钩子测 401/after partial。
+     */
+    override suspend fun readMessageContext(
+        conversationId: String,
+        targetMessageId: String,
+        targetSeq: Long,
+        limit: Int,
+    ): MessageContextWindow {
+        pause()
+        readMessageContextCalls += ContextReadCall(conversationId, targetMessageId, targetSeq, limit)
+        validateLimit(limit)
+        if (targetSeq <= 0L) throw protocol(400, CoreErrorCodes.INVALID_REQUEST, "targetSeq 必须 >= 1")
+        if (targetSeq == Long.MAX_VALUE) throw protocol(400, CoreErrorCodes.INVALID_REQUEST, "targetSeq 溢出")
+        readMessageContextHandler?.let { return it(conversationId, targetMessageId, targetSeq, limit) }
+        return mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            failNextReadMessageContext?.let { failNextReadMessageContext = null; throw CoreException(it) }
+            val all = messageStore[conversationId].orEmpty()
+                .filter { it.seq > 0L }
+                .sortedBy { it.seq }
+            val before = all.filter { it.seq in 1L..targetSeq }.takeLast(limit)
+            val target = before.firstOrNull { it.messageId == targetMessageId && it.seq == targetSeq }
+                ?: return@withLock MessageContextWindow(emptyList(), targetFound = false, afterLoaded = false)
+            val afterFailure = failReadMessageContextAfter
+            if (afterFailure != null) {
+                failReadMessageContextAfter = null
+                if (afterFailure is CoreFailure.AuthRequired) throw CoreException(afterFailure)
+                return@withLock MessageContextWindow(
+                    messages = before.map { it.toContextMessage() },
+                    targetFound = true,
+                    afterLoaded = false,
+                    afterErrorCode = afterFailure.code,
+                )
+            }
+            val after = all.filter { it.seq > targetSeq }.take(limit)
+            val merged = (before + after).distinctBy { it.seq }.sortedBy { it.seq }
+            MessageContextWindow(
+                messages = merged.map { it.toContextMessage() },
+                targetFound = merged.any { it.messageId == targetMessageId && it.seq == targetSeq },
+                afterLoaded = true,
+            )
+        }
+    }
+
+    private fun Message.toContextMessage(): ContextMessage = ContextMessage(
+        messageId = messageId ?: "",
+        conversationId = conversationId,
+        seq = seq,
+        atMs = atMs,
+        sender = sender,
+        text = text,
+        attachments = attachments,
+        mentions = mentions,
+        isMine = isMine,
+        replyToId = replyToId,
+        replyToSeq = replyToSeq,
+    )
 
     override suspend fun clearConversationMessages(conversationId: String): Int {
         pause()
@@ -761,6 +1119,123 @@ class FakePodCoreClient(
         }
     }
 
+    override suspend fun pendingWarmStarts(): List<PendingWarm> {
+        pause()
+        return mutex.withLock {
+            requireRunningLocked()
+            pendingWarmStore.values.toList()
+        }
+    }
+
+    override suspend fun warmStartConversation(conversationId: String): WarmStartOutcome {
+        pause()
+        warmStartCalls += conversationId
+        val outcome = mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            failNextWarmStart?.let {
+                failNextWarmStart = null
+                throw CoreException(it)
+            }
+            val pending = pendingWarmStore.remove(conversationId)
+                ?: throw CoreException(CoreFailure.NotReady("not warm_pending: $conversationId"))
+            val page = buildLatestPageLocked(conversationId, PodCoreLimits.MAX_PAGE_LIMIT)
+            WarmStartOutcome(
+                conversationId = conversationId,
+                fetched = page.messages.size,
+                applied = 0,
+                headSeq = page.headSeq,
+                lastSeq = page.lastSeq,
+                recvSeq = pending.targetSeq,
+                syncedSeq = pending.targetSeq,
+                localFloorSeq = page.localFloorSeq,
+                stale = false,
+            )
+        }
+        if (!outcome.stale) _warmStartResults.tryEmit(outcome)
+        return outcome
+    }
+
+    override suspend fun loadOlderMessages(
+        conversationId: String,
+        beforeSeq: Long,
+        limit: Int,
+    ): OlderHistoryOutcome {
+        pause()
+        loadOlderCalls += Triple(conversationId, beforeSeq, limit)
+        validateLimit(limit)
+        if (beforeSeq <= 0L) throw protocol(400, CoreErrorCodes.INVALID_REQUEST, "beforeSeq 必须 >= 1")
+        return mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            failNextLoadOlder?.let {
+                failNextLoadOlder = null
+                throw CoreException(it)
+            }
+            val page = buildBeforePageLocked(conversationId, beforeSeq, limit)
+            OlderHistoryOutcome(
+                conversationId = conversationId,
+                fetched = 0,
+                applied = 0,
+                headSeq = null,
+                tailSeq = null,
+                localFloorSeq = page.localFloorSeq,
+                serverHasMore = false,
+                retainedFromSeq = null,
+            )
+        }
+    }
+
+    /** Fake-only：标记一个会话为 warm_pending（供 host 调度/空态测试）。 */
+    suspend fun seedWarmPendingForTest(
+        conversationId: String,
+        targetSeq: Long = conversationStore[conversationId]?.lastSeq ?: 0L,
+        generation: Long = 1L,
+        serverRetainedFromSeq: Long? = null,
+        remoteHasMore: Boolean? = null,
+    ) {
+        mutex.withLock {
+            requireConversationLocked(conversationId)
+            pendingWarmStore[conversationId] = PendingWarm(
+                conversationId = conversationId,
+                targetSeq = targetSeq,
+                generation = generation,
+                serverRetainedFromSeq = serverRetainedFromSeq,
+                remoteHasMore = remoteHasMore,
+                updatedAt = config.now(),
+            )
+        }
+    }
+
+    /**
+     * Fake-only H4：用给定 canonical 列表替换会话表（等价测试 DB seeding；不写 SQL/消息）。
+     * 发出 ConversationsChanged 以驱动 ConversationsViewModel 的完整快照重查；隐藏状态重置。
+     */
+    suspend fun seedConversationsForOrderForTest(summaries: List<ConversationSummary>) {
+        pause()
+        val emitted = mutex.withLock {
+            requireRunningLocked()
+            conversationStore.clear()
+            for (summary in summaries) conversationStore[summary.conversationId] = summary
+            hiddenConversationIds.clear()
+            hiddenAtByConversation.clear()
+            listOf(CoreEvent.ConversationsChanged(visibleConversationCountLocked()))
+        }
+        emitAll(emitted)
+    }
+
+    /** Fake-only H4b 前置：设置 pinnedAt 并像 core setter 一样发 ConversationsChanged（host 只重查排序）。 */
+    suspend fun setPinnedAtForTest(conversationId: String, pinnedAt: Long?) {
+        pause()
+        val emitted = mutex.withLock {
+            requireRunningLocked()
+            val conversation = requireConversationLocked(conversationId)
+            conversationStore[conversationId] = conversation.copy(pinnedAt = pinnedAt)
+            listOf(CoreEvent.ConversationsChanged(visibleConversationCountLocked()))
+        }
+        emitAll(emitted)
+    }
+
     override suspend fun sendText(
         conversationId: String,
         text: String,
@@ -790,6 +1265,9 @@ class FakePodCoreClient(
                     MessageState.FAILED -> Unit
                 }
             }
+            // H-4：新引用与失败重试都走同一 core 权威校验（SYSTEM/未结算/异会话/seq0/缺失 → invalid_reply）。
+            val replyTargetId = existing?.replyToId ?: replyToMessageId
+            val replyTarget = replyTargetId?.let { resolveReplyTargetLocked(conversationId, it) }
             val atMs = config.now()
             val pending = existing?.copy(state = MessageState.PENDING, atMs = atMs)
                 ?: Message(
@@ -803,14 +1281,22 @@ class FakePodCoreClient(
                     text = text,
                     state = MessageState.PENDING,
                     isMine = true,
-                    replyToId = replyToMessageId,
+                    replyToId = replyTarget?.messageId,
+                    replyToSeq = replyTarget?.seq,
                 )
             replaceMessageLocked(pending)
             val summary = updatePreviewLocked(conversationId, pending.text, atMs)
             val appended: CoreEvent =
                 if (existing == null) CoreEvent.MessageAppended(pending)
                 else CoreEvent.MessageUpdated(pending)
-            Mutation(pending, listOf(appended, CoreEvent.ConversationChanged(summary)))
+            Mutation(
+                pending,
+                listOf(
+                    appended,
+                    CoreEvent.ConversationChanged(summary),
+                    CoreEvent.ConversationsChanged(visibleConversationCountLocked()),
+                ),
+            )
         }
         emitAll(prepared.events)
         delay(config.sendSettleDelayMs)
@@ -860,6 +1346,432 @@ class FakePodCoreClient(
         emitAll(settlement.events)
         settlement.result.failure?.let { throw CoreException(it) }
         return settlement.result.message
+    }
+
+    // -----------------------------------------------------------------
+    // 附件上传（FFI interface 14 / T6 Fake 状态机）
+    // -----------------------------------------------------------------
+
+    override suspend fun startAttachmentUploads(
+        requests: List<AttachmentUploadRequest>,
+    ): List<AttachmentUploadView> {
+        pause()
+        val views = mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            failNextAttachmentUploadStart?.let {
+                failNextAttachmentUploadStart = null
+                throw CoreException(it)
+            }
+            attachmentUploadStartCalls += requests
+            val active = fakeUploads.values.count {
+                it.view.state == AttachmentUploadState.QUEUED ||
+                    it.view.state == AttachmentUploadState.UPLOADING
+            }
+            if (active + requests.size > attachmentUploadQueueCapacity) {
+                throw CoreException(CoreFailure.Backpressure("Fake upload queue full"))
+            }
+            // per-conversation 草稿 ≤ maxAttachmentsPerMessage（与 FFI start_batch 同点）：
+            // ready/failed/queued/uploading 计；expired/cancelled/已 release 不计。
+            val perConversation = requests.groupingBy { it.conversationId }.eachCount()
+            for ((conversationId, requested) in perConversation) {
+                val now = config.now()
+                val draftActive = fakeUploads.values.count {
+                    it.request.conversationId == conversationId && it.countsTowardDraft(now)
+                }
+                if (draftActive + requested > attachmentLimitsForTest.maxAttachmentsPerMessage) {
+                    throw protocol(
+                        400,
+                        "invalid_attachments",
+                        "单条消息附件最多 ${attachmentLimitsForTest.maxAttachmentsPerMessage} 个（当前待发 $draftActive + 本次 $requested）",
+                    )
+                }
+            }
+            // 原子预检：先全部校验，再一次性入队。
+            val prepared = requests.map { request ->
+                requireConversationLocked(request.conversationId)
+                val file = File(request.sourcePath)
+                if (!file.isFile) {
+                    throw CoreException(CoreFailure.Local(LocalFailureKind.STORAGE, "upload source missing"))
+                }
+                val size = file.length()
+                if (size > attachmentLimitsForTest.fileMaxBytes) {
+                    throw protocol(413, "too_large", "文件超过上限")
+                }
+                request to size
+            }
+            val out = prepared.map { (request, size) ->
+                val id = nextUploadId++
+                val view = AttachmentUploadView(
+                    uploadId = id,
+                    conversationId = request.conversationId,
+                    state = AttachmentUploadState.QUEUED,
+                    bytesSent = 0L,
+                    totalBytes = size,
+                    attachment = null,
+                    expiresAtMs = null,
+                    error = null,
+                    attempt = 1,
+                )
+                fakeUploads[id] = FakeUploadRecord(request, view)
+                view
+            }
+            out
+        }
+        return views
+    }
+
+    override suspend fun cancelAttachmentUpload(uploadId: Long) {
+        pause()
+        val updated: AttachmentUploadView? = mutex.withLock {
+            requireRunningLocked()
+            attachmentUploadCancelCalls += uploadId
+            val record = fakeUploads[uploadId] ?: return@withLock null
+            if (record.view.state == AttachmentUploadState.CANCELLED ||
+                record.view.state == AttachmentUploadState.EXPIRED
+            ) {
+                return@withLock null
+            }
+            val cancelled = record.view.copy(state = AttachmentUploadState.CANCELLED)
+            fakeUploads[uploadId] = record.copy(view = cancelled)
+            cancelled
+        }
+        if (updated != null) emitAll(listOf(CoreEvent.AttachmentUploadUpdated(updated)))
+    }
+
+    override suspend fun retryAttachmentUpload(uploadId: Long): AttachmentUploadView {
+        pause()
+        val updated: AttachmentUploadView = mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            failNextRetryAttachmentUpload?.let {
+                failNextRetryAttachmentUpload = null
+                throw CoreException(it)
+            }
+            attachmentUploadRetryCalls += uploadId
+            val record = fakeUploads[uploadId]
+                ?: throw protocol(404, "attachment_not_found", "上传项不存在")
+            if (record.view.state != AttachmentUploadState.FAILED) {
+                throw protocol(400, CoreErrorCodes.INVALID_REQUEST, "只有失败上传可以重试")
+            }
+            val queued = record.view.copy(
+                state = AttachmentUploadState.QUEUED,
+                bytesSent = 0L,
+                error = null,
+                attempt = record.view.attempt + 1,
+            )
+            fakeUploads[uploadId] = record.copy(view = queued)
+            queued
+        }
+        emitAll(listOf(CoreEvent.AttachmentUploadUpdated(updated)))
+        return updated
+    }
+
+    override suspend fun releaseAttachmentUploadDrafts(
+        conversationId: String,
+        uploadIds: List<Long>,
+    ) {
+        pause()
+        mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            attachmentUploadReleaseDraftCalls += conversationId to uploadIds
+            val wanted = uploadIds.toSet()
+            val removable = setOf(
+                AttachmentUploadState.READY,
+                AttachmentUploadState.FAILED,
+                AttachmentUploadState.EXPIRED,
+                AttachmentUploadState.CANCELLED,
+            )
+            for (id in wanted) {
+                val record = fakeUploads[id] ?: continue
+                if (record.request.conversationId != conversationId) continue
+                // 与 FFI 新 API 同义：queued/uploading 忽略（由调用方先 cancel）；其余移除释放 draft 名额。
+                if (record.view.state in removable) {
+                    fakeUploads.remove(id)
+                }
+            }
+        }
+    }
+
+    override suspend fun sendTextWithAttachments(
+        conversationId: String,
+        text: String,
+        clientMsgId: String,
+        replyToMessageId: String?,
+        attachments: List<AttachmentInfo>,
+    ): Message {
+        pause()
+        if (text.isBlank() && attachments.isEmpty()) {
+            throw protocol(400, CoreErrorCodes.EMPTY_MESSAGE, "消息不能为空")
+        }
+        if (attachments.size > attachmentLimitsForTest.maxAttachmentsPerMessage) {
+            throw protocol(400, CoreErrorCodes.INVALID_REQUEST, "附件超过单条上限")
+        }
+        if (attachments.any { it.kind != "chat" || it.durationMs != null || !FILE_ID_PATTERN.matches(it.fileId) } ||
+            attachments.map { it.fileId }.toSet().size != attachments.size
+        ) {
+            throw protocol(400, "invalid_attachments", "附件引用非法")
+        }
+        if (!CLIENT_MSG_ID_PATTERN.matches(clientMsgId)) {
+            throw protocol(400, CoreErrorCodes.INVALID_CLIENT_MSG_ID, "clientMsgId 非法")
+        }
+        val prepared: Mutation<Message> = mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            requireConversationLocked(conversationId)
+            failNextAttachmentSend?.let {
+                failNextAttachmentSend = null
+                throw CoreException(it)
+            }
+            attachmentSendWithAttachmentsCalls += attachments
+            val existing = findMessageLocked(clientMsgId)
+            if (existing != null) {
+                when (existing.state) {
+                    // 幂等 duplicate 也属于成功：与 FFI send_text_with_attachments 一样 mark_bound。
+                    MessageState.SYNCED -> {
+                        markDraftBoundLocked(attachments)
+                        return existing
+                    }
+                    MessageState.PENDING -> {
+                        markDraftBoundLocked(attachments)
+                        return existing
+                    }
+                    MessageState.ABANDONED -> throw CoreException(
+                        CoreFailure.NotReady("放弃态消息需新的 clientMsgId"),
+                    )
+                    MessageState.FAILED -> Unit
+                }
+            }
+            // H-4：附件发送路径同校验；已有失败行的持久 pointer 优先于本次参数（重试不丢引用）。
+            val replyTargetId = existing?.replyToId ?: replyToMessageId
+            val replyTarget = replyTargetId?.let { resolveReplyTargetLocked(conversationId, it) }
+            val atMs = config.now()
+            val pending = existing?.copy(
+                state = MessageState.PENDING,
+                atMs = atMs,
+                text = text,
+                attachments = attachments,
+            ) ?: Message(
+                rowId = nextRowId++,
+                conversationId = conversationId,
+                messageId = null,
+                clientMsgId = clientMsgId,
+                seq = 0L,
+                atMs = atMs,
+                sender = meSender(),
+                text = text,
+                state = MessageState.PENDING,
+                isMine = true,
+                attachments = attachments,
+                replyToId = replyTarget?.messageId,
+                replyToSeq = replyTarget?.seq,
+            )
+            replaceMessageLocked(pending)
+            // 新 FFI 语义：prepare_send_with_attachments 成功（本地乐观 row 已建）即 mark_bound，
+            // 网络/5xx/超时失败也释放 draft 名额；静态校验失败不走这里，不误 mark。
+            markDraftBoundLocked(attachments)
+            val summary = updatePreviewLocked(
+                conversationId,
+                text.ifBlank { "[附件]" },
+                atMs,
+            )
+            val appended: CoreEvent =
+                if (existing == null) CoreEvent.MessageAppended(pending)
+                else CoreEvent.MessageUpdated(pending)
+            Mutation(
+                pending,
+                listOf(
+                    appended,
+                    CoreEvent.ConversationChanged(summary),
+                    CoreEvent.ConversationsChanged(visibleConversationCountLocked()),
+                ),
+            )
+        }
+        emitAll(prepared.events)
+        delay(config.sendSettleDelayMs)
+        val settlement: Mutation<SettlementOutcome> = mutex.withLock {
+            requireRunningLocked()
+            val current = messageStore[conversationId]
+                ?.firstOrNull { it.rowId == prepared.result.rowId }
+                ?: throw CoreException(CoreFailure.NotReady("待结算消息已不存在"))
+            val outcome = settleLocked(current)
+            // 只有服务端成功（含 Fake 结算成功）才与 FFI mark_bound 同口径释放该 fileId 的草稿名额；
+            // 失败保持 count（Android 本地由新的 release_draft API 在 consume 时先清）。
+            if (outcome.result.failure == null) markDraftBoundLocked(attachments)
+            outcome
+        }
+        emitAll(settlement.events)
+        settlement.result.failure?.let { throw CoreException(it) }
+        return settlement.result.message
+    }
+
+    /** 与 FFI mark_bound 同口径：把 ready 项的草稿名额释放（同 conversation 的 fileId 匹配）。 */
+    private fun markDraftBoundLocked(attachments: List<AttachmentInfo>) {
+        val fileIds = attachments.map { it.fileId }.toSet()
+        if (fileIds.isEmpty()) return
+        for ((id, record) in fakeUploads.entries.toList()) {
+            if (record.draftReleased) continue
+            val fileId = record.view.attachment?.fileId ?: continue
+            if (fileId in fileIds) {
+                fakeUploads[id] = record.copy(draftReleased = true)
+            }
+        }
+    }
+
+    /** 测试：该会话当前占用 per-conv draft 名额的 upload 数（expired/cancelled/released 不计）。 */
+    fun attachmentDraftActiveCountForTest(conversationId: String): Int {
+        val now = config.now()
+        return fakeUploads.values.count {
+            it.request.conversationId == conversationId && it.countsTowardDraft(now)
+        }
+    }
+
+    override suspend fun attachmentLimits(): AttachmentLimits =
+        mutex.withLock { attachmentLimitsForTest }
+
+    override suspend fun refreshAttachmentLimits(): AttachmentLimits {
+        pause()
+        return mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            attachmentLimitsRefreshCalls += 1
+            failNextAttachmentLimitsRefresh?.let {
+                failNextAttachmentLimitsRefresh = null
+                throw CoreException(it)
+            }
+            attachmentLimitsForTest
+        }
+    }
+
+    override suspend fun attachmentUsage(): AttachmentUsage =
+        mutex.withLock { attachmentUsageForTest }
+
+    override suspend fun refreshAttachmentUsage(): AttachmentUsage {
+        pause()
+        return mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            attachmentUsageRefreshCalls += 1
+            failNextAttachmentUsageRefresh?.let {
+                failNextAttachmentUsageRefresh = null
+                throw CoreException(it)
+            }
+            attachmentUsageForTest
+        }
+    }
+
+
+    private fun cleanupPreviewOrDefaultLocked(): AttachmentCleanupPreview {
+        attachmentCleanupPreviewForTest?.let { return it }
+        return AttachmentCleanupPreview(
+            cutoffAt = config.now() - 7L * 24L * 3600L * 1000L,
+            buckets = AttachmentCleanupScope.entries.map {
+                AttachmentCleanupBucket(scope = it.wire, fileCount = 0L, bytes = 0L)
+            },
+            usage = attachmentUsageForTest,
+        )
+    }
+
+    override suspend fun attachmentCleanupPreview(): AttachmentCleanupPreview {
+        pause()
+        return mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            attachmentCleanupPreviewCalls += 1
+            failNextAttachmentCleanupPreview?.let {
+                failNextAttachmentCleanupPreview = null
+                throw CoreException(it)
+            }
+            val preview = cleanupPreviewOrDefaultLocked()
+            // 与 core 一致：preview 成功也回写 attachment usage cache。
+            attachmentUsageForTest = preview.usage
+            preview
+        }
+    }
+
+    override suspend fun cleanupAttachments(scope: String): AttachmentCleanupResult {
+        pause()
+        if (AttachmentCleanupScope.fromWire(scope) == null) {
+            throw protocol(400, CoreErrorCodes.INVALID_REQUEST, "unknown attachment cleanup scope")
+        }
+        return mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            attachmentCleanupCalls += scope
+            failNextCleanupAttachments?.let {
+                failNextCleanupAttachments = null
+                throw CoreException(it)
+            }
+            val preview = cleanupPreviewOrDefaultLocked()
+            val bucket = preview.bucketFor(AttachmentCleanupScope.fromWire(scope)!!)
+            val result = attachmentCleanupResultForTest ?: AttachmentCleanupResult(
+                scope = scope,
+                removedFiles = bucket.fileCount,
+                removedBytes = bucket.bytes,
+                usage = AttachmentUsage(
+                    usedBytes = (preview.usage.usedBytes - bucket.bytes).coerceAtLeast(0L),
+                    quotaBytes = preview.usage.quotaBytes,
+                    fileCount = (preview.usage.fileCount - bucket.fileCount).coerceAtLeast(0L),
+                ),
+            )
+            attachmentUsageForTest = result.usage
+            // 模拟 server 幂等/状态变化：被清理 bucket 归零；all 归零；跨 bucket 同步。
+            if (attachmentCleanupPreviewForTest != null) {
+                val updatedBuckets = preview.buckets.map { b ->
+                    when {
+                        scope == AttachmentCleanupScope.ALL.wire -> b.copy(fileCount = 0L, bytes = 0L)
+                        b.scope == scope -> b.copy(fileCount = 0L, bytes = 0L)
+                        b.scope == AttachmentCleanupScope.ALL.wire -> b.copy(
+                            fileCount = (b.fileCount - result.removedFiles).coerceAtLeast(0L),
+                            bytes = (b.bytes - result.removedBytes).coerceAtLeast(0L),
+                        )
+                        else -> b
+                    }
+                }
+                attachmentCleanupPreviewForTest = preview.copy(buckets = updatedBuckets, usage = result.usage)
+            }
+            result
+        }
+    }
+    /** 测试：注入任意上传状态并发出与真实 FFI 同形的 AttachmentUploadUpdated 事件。 */
+    suspend fun updateAttachmentUploadForTest(
+        uploadId: Long,
+        transform: (AttachmentUploadView) -> AttachmentUploadView,
+    ): AttachmentUploadView {
+        val updated = mutex.withLock {
+            val record = fakeUploads[uploadId]
+                ?: error("unknown fake upload id: $uploadId")
+            val next = transform(record.view)
+            fakeUploads[uploadId] = record.copy(view = next)
+            next
+        }
+        _events.emit(CoreEvent.AttachmentUploadUpdated(updated))
+        return updated
+    }
+
+    /** 测试：上传成功（Ready，带 server 200 快照与可选 TTL）。 */
+    suspend fun completeAttachmentUploadForTest(
+        uploadId: Long,
+        expiresAtMs: Long? = config.now() + AttachmentLimits.Defaults.attachmentPendingTtlMs,
+        mime: String = "application/octet-stream",
+        fileId: String = uploadId.toString(16).padStart(32, '0'),
+    ): AttachmentUploadView = updateAttachmentUploadForTest(uploadId) { view ->
+        val name = fakeUploads[uploadId]?.request?.displayName ?: "attachment-$uploadId"
+        view.copy(
+            state = AttachmentUploadState.READY,
+            bytesSent = view.totalBytes,
+            attachment = AttachmentInfo(
+                fileId = fileId,
+                kind = "chat",
+                name = name,
+                mime = mime,
+                size = view.totalBytes,
+                durationMs = null,
+            ),
+            expiresAtMs = expiresAtMs,
+            error = null,
+        )
     }
 
     override suspend fun markRead(conversationId: String, readSeq: Long) {
@@ -940,14 +1852,20 @@ class FakePodCoreClient(
      * 写入发生在 `handle.awaitResult()` 内，遵守 [attachmentDownloadGate] / [failNextAttachmentDownload]
      * / [attachmentDownloadHandles] 等既有及新增测试钩子（取消在写盘前生效 → 抛 `Cancelled` 且不落盘）。
      */
-    override suspend fun startAttachmentDownload(fileId: String, destPath: String): AttachmentDownload {
+    override suspend fun startAttachmentDownload(
+        fileId: String,
+        destPath: String,
+        downloadClass: AttachmentDownloadClass,
+        origin: AttachmentDownloadOrigin,
+    ): AttachmentDownload {
         pause()
         mutex.withLock {
             requireRunningLocked()
             requireAuthenticatedLocked()
         }
         attachmentDownloadCalls += fileId to destPath
-        val handle = FakeAttachmentDownloadHandle(this, fileId, destPath)
+        attachmentDownloadStartCalls += AttachmentDownloadStartCall(fileId, destPath, downloadClass, origin)
+        val handle = FakeAttachmentDownloadHandle(this, fileId, destPath, downloadClass, origin)
         attachmentDownloadHandles += handle
         return handle
     }
@@ -985,14 +1903,16 @@ class FakePodCoreClient(
     override suspend fun updateAgent(
         agentId: String,
         name: String?,
+        avatar: String?,
         visibility: String?,
     ): AgentSummary {
         pause()
-        if (name == null && visibility == null) {
+        if (name == null && avatar == null && visibility == null) {
             throw protocol(400, CoreErrorCodes.INVALID_REQUEST, "至少提供一个要修改的字段")
         }
         val normalizedName = name?.let { validateAgentName(it) }
         visibility?.let { validateAgentVisibility(it) }
+        // 与真实 core 一致：avatar 原样上送，服务端负责字节上限/格式校验（Some("") 清空）。
         return mutex.withLock {
             requireRunningLocked()
             requireAuthenticatedLocked()
@@ -1000,6 +1920,7 @@ class FakePodCoreClient(
                 ?: throw protocol(404, CoreErrorCodes.AGENT_NOT_FOUND, "agent 不存在")
             val updated = agent.copy(
                 name = normalizedName ?: agent.name,
+                avatar = if (avatar != null) avatar.ifEmpty { null } else agent.avatar,
                 visibility = visibility ?: agent.visibility,
             )
             agentStore[agentId] = updated
@@ -1060,6 +1981,225 @@ class FakePodCoreClient(
         }
         emitAll(step.events)
         return step.result
+    }
+
+    // -----------------------------------------------------------------
+    // 群聊一期（Fake 内存模拟；权限/校验的权威仍在 server，这里只模拟核心结果/错误）
+    // -----------------------------------------------------------------
+
+    override suspend fun createGroup(
+        name: String,
+        agentIds: List<String>,
+        settings: GroupSettingsPatch?,
+    ): ConversationSummary {
+        pause()
+        val step: Mutation<ConversationSummary> = mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            failNextCreateGroup?.let { failNextCreateGroup = null; throw CoreException(it) }
+            val normalizedName = validateGroupName(name)
+            val agents = agentIds.distinct().map { agentId ->
+                agentStore[agentId]
+                    ?: throw protocol(400, CoreErrorCodes.INVALID_MEMBER, "agent 不存在或不属于当前账号：$agentId")
+            }
+            val base = defaultGroupSettings()
+            val requestedPolicy = settings?.userInvitePolicy
+            if (requestedPolicy != null && requestedPolicy !in GROUP_USER_INVITE_POLICIES) {
+                throw protocol(400, CoreErrorCodes.INVALID_REQUEST, "userInvitePolicy 非法")
+            }
+            val effective = GroupSettings(
+                userInvitePolicy = requestedPolicy ?: base.userInvitePolicy,
+                agentInviteEnabled = settings?.agentInviteEnabled ?: base.agentInviteEnabled,
+                maxMembers = base.maxMembers,
+            )
+            if (agents.isNotEmpty() && !effective.agentInviteEnabled) {
+                throw protocol(403, CoreErrorCodes.AGENT_INVITE_DISABLED, "已关闭 agent 邀请")
+            }
+            if (1 + agents.size > effective.maxMembers) {
+                throw protocol(409, CoreErrorCodes.MEMBER_LIMIT_EXCEEDED, "群成员数量已达上限")
+            }
+            val now = config.now()
+            val groupId = "g${nextGroupId++}"
+            val members = buildList {
+                add(meConversationMember().copy(joinedAt = now))
+                agents.forEach { agent -> add(agentConversationMember(agent).copy(joinedAt = now)) }
+            }
+            val summary = ConversationSummary(
+                conversationId = groupId,
+                type = ConversationType.GROUP,
+                title = normalizedName,
+                lastSeq = 0L,
+                readSeq = 0L,
+                unreadCount = 0,
+                lastPreview = null,
+                lastMessageAt = now,
+                updatedAt = now,
+                members = members,
+                settings = effective,
+            )
+            conversationStore[groupId] = summary
+            messageStore[groupId] = mutableListOf()
+            lastSeqByConversation[groupId] = 0L
+            hiddenConversationIds.remove(groupId)
+            hiddenAtByConversation.remove(groupId)
+            Mutation(summary, listOf(CoreEvent.ConversationsChanged(visibleConversationCountLocked())))
+        }
+        emitAll(step.events)
+        return step.result
+    }
+
+    override suspend fun renameGroup(groupId: String, name: String): ConversationSummary {
+        pause()
+        val step: Mutation<ConversationSummary> = mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            failNextRenameGroup?.let { failNextRenameGroup = null; throw CoreException(it) }
+            val group = requireGroupLocked(groupId)
+            requireGroupOwnerLocked(group)
+            val normalizedName = validateGroupName(name)
+            val updated = group.copy(title = normalizedName, updatedAt = config.now())
+            conversationStore[groupId] = updated
+            Mutation(updated, listOf(CoreEvent.ConversationsChanged(visibleConversationCountLocked())))
+        }
+        emitAll(step.events)
+        return step.result
+    }
+
+    override suspend fun updateGroupSettings(
+        groupId: String,
+        patch: GroupSettingsPatch,
+    ): GroupSettings {
+        pause()
+        val step: Mutation<GroupSettings> = mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            failNextUpdateGroupSettings?.let { failNextUpdateGroupSettings = null; throw CoreException(it) }
+            val group = requireGroupLocked(groupId)
+            requireGroupOwnerLocked(group)
+            if (patch.userInvitePolicy == null && patch.agentInviteEnabled == null) {
+                throw protocol(400, CoreErrorCodes.INVALID_REQUEST, "至少提供一个要修改的设置字段")
+            }
+            if (patch.userInvitePolicy != null && patch.userInvitePolicy !in GROUP_USER_INVITE_POLICIES) {
+                throw protocol(400, CoreErrorCodes.INVALID_REQUEST, "userInvitePolicy 非法")
+            }
+            val current = group.settings ?: defaultGroupSettings()
+            val updated = current.copy(
+                userInvitePolicy = patch.userInvitePolicy ?: current.userInvitePolicy,
+                agentInviteEnabled = patch.agentInviteEnabled ?: current.agentInviteEnabled,
+            )
+            conversationStore[groupId] = group.copy(settings = updated, updatedAt = config.now())
+            Mutation(updated, listOf(CoreEvent.ConversationsChanged(visibleConversationCountLocked())))
+        }
+        emitAll(step.events)
+        return step.result
+    }
+
+    override suspend fun addGroupAgent(groupId: String, agentId: String): ConversationSummary {
+        pause()
+        val step: Mutation<ConversationSummary> = mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            failNextAddGroupAgent?.let { failNextAddGroupAgent = null; throw CoreException(it) }
+            val group = requireGroupLocked(groupId)
+            requireGroupOwnerLocked(group)
+            val settings = group.settings ?: defaultGroupSettings()
+            if (!settings.agentInviteEnabled) {
+                throw protocol(403, CoreErrorCodes.AGENT_INVITE_DISABLED, "已关闭 agent 邀请")
+            }
+            val agent = agentStore[agentId]
+                ?: throw protocol(400, CoreErrorCodes.INVALID_MEMBER, "agent 不存在或不属于当前账号：$agentId")
+            if (group.members.any { it.kind == MemberKind.AGENT && it.id == agentId }) {
+                throw protocol(409, CoreErrorCodes.ALREADY_MEMBER, "agent 已在群聊中")
+            }
+            if (group.members.size + 1 > settings.maxMembers) {
+                throw protocol(409, CoreErrorCodes.MEMBER_LIMIT_EXCEEDED, "群成员数量已达上限")
+            }
+            val updated = group.copy(
+                members = group.members + agentConversationMember(agent).copy(joinedAt = config.now()),
+                updatedAt = config.now(),
+            )
+            conversationStore[groupId] = updated
+            Mutation(updated, listOf(CoreEvent.ConversationsChanged(visibleConversationCountLocked())))
+        }
+        emitAll(step.events)
+        return step.result
+    }
+
+    override suspend fun removeGroupMember(
+        groupId: String,
+        memberKind: String,
+        memberId: String,
+    ): ConversationSummary {
+        pause()
+        val step: Mutation<ConversationSummary> = mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            failNextRemoveGroupMember?.let { failNextRemoveGroupMember = null; throw CoreException(it) }
+            val group = requireGroupLocked(groupId)
+            requireGroupOwnerLocked(group)
+            if (memberKind == MemberKind.ACCOUNT.wire) {
+                throw protocol(403, CoreErrorCodes.CANNOT_REMOVE_OWNER, "不能移除群主")
+            }
+            if (memberKind != MemberKind.AGENT.wire) {
+                throw protocol(400, CoreErrorCodes.INVALID_MEMBER, "一期仅支持移除 agent 成员")
+            }
+            val index = group.members.indexOfFirst { it.kind == MemberKind.AGENT && it.id == memberId }
+            if (index < 0) throw protocol(404, CoreErrorCodes.GROUP_NOT_FOUND, "群成员不存在")
+            val updated = group.copy(
+                members = group.members.filterIndexed { i, _ -> i != index },
+                updatedAt = config.now(),
+            )
+            conversationStore[groupId] = updated
+            Mutation(updated, listOf(CoreEvent.ConversationsChanged(visibleConversationCountLocked())))
+        }
+        emitAll(step.events)
+        return step.result
+    }
+
+    override suspend fun dissolveGroup(groupId: String) {
+        pause()
+        val events: List<CoreEvent> = mutex.withLock {
+            requireRunningLocked()
+            requireAuthenticatedLocked()
+            failNextDissolveGroup?.let { failNextDissolveGroup = null; throw CoreException(it) }
+            val group = requireGroupLocked(groupId)
+            requireGroupOwnerLocked(group)
+            hiddenConversationIds += groupId
+            hiddenAtByConversation[groupId] = config.now()
+            dissolvedGroupIds += groupId
+            pendingWarmStore.remove(groupId)
+            listOf(CoreEvent.ConversationsChanged(visibleConversationCountLocked()))
+        }
+        emitAll(events)
+    }
+
+    private fun validateGroupName(raw: String): String {
+        val normalized = raw.trim()
+        val count = normalized.codePointCount(0, normalized.length)
+        if (count !in 1..40 || normalized.any { it.isISOControl() }) {
+            throw protocol(400, CoreErrorCodes.INVALID_GROUP_NAME, "群聊名称需为 1–40 个字符且不含控制字符")
+        }
+        return normalized
+    }
+
+    private fun defaultGroupSettings(): GroupSettings =
+        GroupSettings(userInvitePolicy = "owner_only", agentInviteEnabled = true, maxMembers = 50L)
+
+    private fun requireGroupLocked(groupId: String): ConversationSummary {
+        val group = conversationStore[groupId]
+        if (group == null || group.type != ConversationType.GROUP || groupId in dissolvedGroupIds) {
+            throw protocol(404, CoreErrorCodes.GROUP_NOT_FOUND, "群聊不存在或已被解散：$groupId")
+        }
+        return group
+    }
+
+    private fun requireGroupOwnerLocked(group: ConversationSummary) {
+        val ownerId = group.members.firstOrNull {
+            it.kind == MemberKind.ACCOUNT && it.role == MemberRole.OWNER
+        }?.id
+        if (ownerId != account.accountId) {
+            throw protocol(403, CoreErrorCodes.NOT_GROUP_OWNER, "只有群主可以管理群聊")
+        }
     }
 
     // -----------------------------------------------------------------
@@ -1198,16 +2338,26 @@ class FakePodCoreClient(
             conversationStore[conversationId] = updated
             // 新尾消息（seq > 旧 lastSeq）：与 core 一致，隐藏会话自动恢复显示。
             hiddenConversationIds -= conversationId
+            hiddenAtByConversation.remove(conversationId)
             Mutation(
                 message,
                 listOf(
                     CoreEvent.MessageAppended(message, replay = replay),
                     CoreEvent.ConversationChanged(updated),
+                    // H4：普通会话 lastMessageAt 变化 → 让 ViewModel 重取 core canonical 快照（与 bridge 对齐）。
+                    CoreEvent.ConversationsChanged(visibleConversationCountLocked()),
                 ),
             )
         }
         emitAll(step.events)
         return step.result
+    }
+
+    /** 模拟 core 的结构变更事件（**仅 Fake**；warm 成功后的 ConversationsChanged 等测试驱动）。 */
+    suspend fun simulateConversationsChanged(
+        count: Int = conversationStore.size,
+    ) {
+        emitAll(listOf(CoreEvent.ConversationsChanged(count)))
     }
 
     /**
@@ -1357,6 +2507,7 @@ class FakePodCoreClient(
     // -----------------------------------------------------------------
 
     private fun authenticateLocked(deviceId: String = SEED_DEVICE_ID): List<CoreEvent> {
+        fakeUploads.clear()
         authenticated = true
         val state = SessionState.Authenticated(account, deviceId)
         _sessionState.value = state
@@ -1400,9 +2551,14 @@ class FakePodCoreClient(
         conversationStore[conversation.conversationId] = updated
         // 自己新发的已结算消息同样推进 lastSeq → 隐藏会话自动恢复显示（core settle 语义）。
         hiddenConversationIds -= conversation.conversationId
+        hiddenAtByConversation.remove(conversation.conversationId)
         return Mutation(
             SettlementOutcome(settled, failure = null),
-            listOf(CoreEvent.MessageUpdated(settled), CoreEvent.ConversationChanged(updated)),
+            listOf(
+                CoreEvent.MessageUpdated(settled),
+                CoreEvent.ConversationChanged(updated),
+                CoreEvent.ConversationsChanged(visibleConversationCountLocked()),
+            ),
         )
     }
 
@@ -1472,6 +2628,20 @@ class FakePodCoreClient(
         return updated
     }
 
+    /** H-4 Fake 镜像：仅同会话、SYNCED、seq>0、非 SYSTEM 的 messageId 可引用；失败抛 invalid_reply。 */
+    private fun resolveReplyTargetLocked(conversationId: String, replyToMessageId: String): Message {
+        val target = messageStore[conversationId].orEmpty().firstOrNull {
+            it.messageId == replyToMessageId &&
+                it.state == MessageState.SYNCED &&
+                it.seq > 0L &&
+                it.sender.kind != SenderKind.SYSTEM
+        }
+        if (target == null) {
+            throw protocol(400, CoreErrorCodes.INVALID_REPLY, "被引用消息不可用或不在当前会话")
+        }
+        return target
+    }
+
     private fun findMessageLocked(clientMsgId: String): Message? {
         for (messages in messageStore.values) {
             val hit = messages.firstOrNull { it.clientMsgId == clientMsgId }
@@ -1531,17 +2701,33 @@ class FakePodCoreClient(
                 "会话不存在：$conversationId",
             )
 
-    /** Fake 的本地会话列表排序（与 core 一致：置顶优先、最近消息时间倒序）；可按可见性过滤。 */
+    /**
+     * Fake 的 core SQL canonical 排序镜像（H4；不是第二个 policy）：
+     * hidden_at ASC（visible/hidden 分区，hidden_at ASC）→ pinned_at DESC → lastMessageAt DESC → conversationId ASC。
+     * 仅测试用；生产 core 是唯一 owner。
+     */
+    private fun canonicalConversationOrder(): Comparator<ConversationSummary> =
+        compareBy<ConversationSummary> { if (it.conversationId in hiddenConversationIds) 1 else 0 }
+            .thenBy {
+                if (it.conversationId in hiddenConversationIds) {
+                    hiddenAtByConversation[it.conversationId] ?: Long.MAX_VALUE
+                } else {
+                    0L
+                }
+            }
+            .thenByDescending { it.pinnedAt != null }
+            .thenByDescending { it.pinnedAt ?: Long.MIN_VALUE }
+            .thenByDescending { it.lastMessageAt }
+            .thenBy { it.conversationId }
+
+    /** Fake 的本地会话列表（与 core canonical 一致）；includeHidden 时 visible 全在前、hidden 按 hidden_at。 */
     private fun sortedConversationsLocked(
         limit: Int,
         includeHidden: Boolean,
     ): List<ConversationSummary> = conversationStore.values
         .asSequence()
         .filter { includeHidden || it.conversationId !in hiddenConversationIds }
-        .sortedWith(
-            compareByDescending<ConversationSummary> { it.pinnedAt ?: Long.MIN_VALUE }
-                .thenByDescending { it.lastMessageAt },
-        )
+        .sortedWith(canonicalConversationOrder())
         .take(limit)
         .toList()
 
@@ -2030,6 +3216,9 @@ class FakePodCoreClient(
         private const val FNV_PRIME = 1099511628211L
 
         private val CLIENT_MSG_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,64}")
+        private val FILE_ID_PATTERN = Regex("[0-9a-f]{32}")
+
+        private val GROUP_USER_INVITE_POLICIES = setOf("owner_only", "all_members")
     }
 }
 
@@ -2041,10 +3230,20 @@ class FakePodCoreClient(
  * - cancel() 幂等；写盘前生效 → 抛 `CoreException(CoreFailure.Cancelled)` 且不写文件；
  * - [ignoreCancelForTest] 模拟「取消晚到、已进入写盘提交」→ waitResult 最终成功（以结果为准）。
  */
+/** 一次 Fake `startAttachmentDownload` 的 class/origin 记录（FFI16 适配测试用）。 */
+data class AttachmentDownloadStartCall(
+    val fileId: String,
+    val destPath: String,
+    val downloadClass: AttachmentDownloadClass,
+    val origin: AttachmentDownloadOrigin,
+)
+
 class FakeAttachmentDownloadHandle(
     private val client: FakePodCoreClient,
     val fileId: String,
     val destPath: String,
+    val downloadClass: AttachmentDownloadClass = AttachmentDownloadClass.CHAT_ATTACH,
+    val downloadOrigin: AttachmentDownloadOrigin = AttachmentDownloadOrigin.EXPLICIT,
 ) : AttachmentDownload {
     private val cancelSignal = CompletableDeferred<Unit>()
     private val stateLock = Any()
@@ -2069,12 +3268,21 @@ class FakeAttachmentDownloadHandle(
     var awaitResultCalls: Int = 0
         private set
 
+    @Volatile
+    var ackCalls: Int = 0
+        private set
+
     /** 测试钩子：改写进度快照（received/total；total 默认沿用当前值）。 */
     fun setProgress(received: Long, total: Long? = progress.total) {
         progress = AttachmentDownloadProgress(received = received, total = total)
     }
 
     override fun progress(): AttachmentDownloadProgress = progress
+
+    override fun ackProcessed() {
+        ackCalls += 1
+        client.attachmentDownloadAckCalls += fileId
+    }
 
     override fun cancel() {
         val firstCall: Boolean
@@ -2129,3 +3337,17 @@ class FakeAttachmentDownloadHandle(
         return bytes.size.toLong()
     }
 }
+
+data class NotificationDispatchCall(
+    val input: NotificationGateInput,
+    val host: NotificationGateHost,
+    val nowMs: Long,
+)
+
+/** FFI19 Fake readMessageContext 调用记录（测试断言）。 */
+data class ContextReadCall(
+    val conversationId: String,
+    val targetMessageId: String,
+    val targetSeq: Long,
+    val limit: Int,
+)

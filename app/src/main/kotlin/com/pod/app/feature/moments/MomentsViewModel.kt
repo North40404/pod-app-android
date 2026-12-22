@@ -135,6 +135,8 @@ class MomentsViewModel(
                     is CoreEvent.MomentCreated -> upsertMoment(event.moment)
                     is CoreEvent.MomentUpdated -> upsertMoment(event.moment)
                     is CoreEvent.MomentDeleted -> removeMoment(event.momentId)
+                    // FFI19：pin/mute 偏好与动态页无关（显式 no-op）。
+                    is CoreEvent.ConversationPreferenceChanged -> Unit
                     else -> Unit
                 }
             }

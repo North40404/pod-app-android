@@ -160,6 +160,7 @@ object CoreErrorCodes {
     const val INVALID_LIMIT = "invalid_limit"
     const val INVALID_PASSWORD = "invalid_password"
     const val INVALID_NICKNAME = "invalid_nickname"
+    const val INVALID_AVATAR = "invalid_avatar"
     const val INVALID_ACCOUNT_ID = "invalid_account_id"
     const val INVALID_CREDENTIALS = "invalid_credentials"
     const val INVALID_PROOF = "invalid_proof"
@@ -170,6 +171,8 @@ object CoreErrorCodes {
     const val INVALID_DEVICE_NAME = "invalid_device_name"
     const val EMPTY_MESSAGE = "empty_message"
     const val TEXT_TOO_LONG = "text_too_long"
+    /** H4 引用目标不可引用（SYSTEM/pending/failed/异会话/seq0/缺失）。 */
+    const val INVALID_REPLY = "invalid_reply"
     const val DEVICE_REVOKED = "device_revoked"
     const val DEVICE_NOT_FOUND = "device_not_found"
     // ---- M4（14-M4契约 §3.1；删除已吊销设备）----
@@ -200,4 +203,13 @@ object CoreErrorCodes {
     const val UNAVAILABLE = "unavailable"
     const val NOT_FOUND = "not_found"
     const val INTERNAL = "internal"
+    // ---- 群聊一期（group-chat-contract v1 §6）----
+    const val INVALID_GROUP_NAME = "invalid_group_name"
+    const val INVALID_MEMBER = "invalid_member"
+    const val NOT_GROUP_OWNER = "not_group_owner"
+    const val CANNOT_REMOVE_OWNER = "cannot_remove_owner"
+    const val AGENT_INVITE_DISABLED = "agent_invite_disabled"
+    const val GROUP_NOT_FOUND = "group_not_found"
+    const val ALREADY_MEMBER = "already_member"
+    const val MEMBER_LIMIT_EXCEEDED = "member_limit_exceeded"
 }

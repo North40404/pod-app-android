@@ -9,7 +9,6 @@ description = "Pod App Android：UniFFI 绑定生成器（只调 uniffi CLI；�
 # （workspace 只聚合 pod-core / pod-app-win / pod-math；生成器不参与 pod-core 构建）。
 # 空 `[workspace]` 用于声明独立 workspace，否则 cargo 会把它误判为 project-dev workspace 的成员。
 [workspace]
-exclude = ["core"]
 
 # 绑定生成器入口：等价 app-services 的 embedded-uniffi-bindgen（android/05 §4.3）。
 [[bin]]

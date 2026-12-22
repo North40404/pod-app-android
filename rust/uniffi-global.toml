@@ -9,4 +9,4 @@
 # 路径相对**本文件所在目录**解析（uniffi 0.33 `GlobalConfig::from_file` 语义）。
 # 键名是 UniFFI 元数据里的 crate name（= pod-core 的 [lib].name：pod_core）。
 [crate-roots]
-pod_core = "core"
+pod_core = "../../pod-core"

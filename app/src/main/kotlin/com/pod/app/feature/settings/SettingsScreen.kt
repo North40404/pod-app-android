@@ -4,10 +4,12 @@ import android.Manifest
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -28,7 +30,10 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -37,13 +42,18 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +64,7 @@ import com.pod.app.ui.accessibility.podAccessibilityRoot
 import com.pod.app.ui.accessibility.SemanticIds
 import com.pod.app.BuildConfig
 import com.pod.app.R
+import com.pod.app.bridge.AttachmentCleanupScope
 import com.pod.app.bridge.DeviceRequestState
 import com.pod.app.bridge.AccountInfo
 import com.pod.app.bridge.DeviceInfo
@@ -67,6 +78,7 @@ import com.pod.app.feature.notifications.NotificationTester
 import com.pod.app.platform.AppPrefs
 import com.pod.app.platform.attachments.AndroidAttachmentDownloadLocation
 import com.pod.app.platform.notifications.NotificationPermissions
+import com.pod.app.ui.components.AvatarImage
 import com.pod.app.ui.text.UiMessage
 import com.pod.app.ui.text.PlatformLabels
 import com.pod.app.ui.text.asString
@@ -112,6 +124,7 @@ fun SettingsRoute(
     appPrefs: AppPrefs,
     notificationPermission: NotificationPermissionChecker,
     notificationTester: NotificationTester?,
+    onOpenProfile: () -> Unit = {},
     onLoggedOut: () -> Unit = {},
     onWipeCompleted: () -> Unit = {},
     onServerChanged: (String) -> Unit = {},
@@ -185,6 +198,7 @@ fun SettingsRoute(
         onPendingConfirmDismiss = viewModel::dismissPendingConfirm,
         onPendingConfirm = viewModel::confirmPendingDecision,
         onDismissNotice = viewModel::dismissNotice,
+        onOpenProfile = onOpenProfile,
         onRequestRevoke = viewModel::requestRevoke,
         onRequestPurge = viewModel::requestPurge,
         onRequestRename = viewModel::requestRename,
@@ -222,6 +236,15 @@ fun SettingsRoute(
         onClearAllChatsConfirm = viewModel::confirmClearAllChats,
         onClearAllChatsDismiss = viewModel::dismissClearAllChats,
         onClearAttachmentCache = viewModel::clearAttachmentCache,
+        onOpenAttachmentCleanupDialog = viewModel::openAttachmentCleanupDialog,
+        onRetryAttachmentCleanupPreview = viewModel::retryAttachmentCleanupPreview,
+        onSelectAttachmentCleanupScope = viewModel::selectAttachmentCleanupScope,
+        onRequestAttachmentCleanupConfirm = viewModel::requestAttachmentCleanupConfirm,
+        onDismissAttachmentCleanupConfirm = viewModel::dismissAttachmentCleanupConfirm,
+        onConfirmAttachmentCleanup = viewModel::confirmAttachmentCleanup,
+        onRetryAttachmentCleanup = viewModel::retryAttachmentCleanup,
+        onDismissAttachmentCleanupDialog = viewModel::dismissAttachmentCleanupDialog,
+        onRetryAttachmentUsage = viewModel::refreshServerAttachmentUsage,
         onRevokeConfirm = viewModel::confirmRevoke,
         onRevokeDismiss = viewModel::dismissRevoke,
         onPurgeConfirm = viewModel::confirmPurge,
@@ -244,6 +267,7 @@ private fun SettingsScreenContent(
     onPendingConfirmDismiss: () -> Unit,
     onPendingConfirm: () -> Unit,
     onDismissNotice: () -> Unit,
+    onOpenProfile: () -> Unit,
     onRequestRevoke: (DeviceInfo) -> Unit,
     onRequestPurge: (DeviceInfo) -> Unit,
     onRequestRename: (DeviceInfo) -> Unit,
@@ -268,6 +292,15 @@ private fun SettingsScreenContent(
     onClearAllChatsConfirm: () -> Unit,
     onClearAllChatsDismiss: () -> Unit,
     onClearAttachmentCache: () -> Unit,
+    onOpenAttachmentCleanupDialog: () -> Unit,
+    onRetryAttachmentCleanupPreview: () -> Unit,
+    onSelectAttachmentCleanupScope: (AttachmentCleanupScope) -> Unit,
+    onRequestAttachmentCleanupConfirm: () -> Unit,
+    onDismissAttachmentCleanupConfirm: () -> Unit,
+    onConfirmAttachmentCleanup: () -> Unit,
+    onRetryAttachmentCleanup: () -> Unit,
+    onDismissAttachmentCleanupDialog: () -> Unit,
+    onRetryAttachmentUsage: () -> Unit,
     onRevokeConfirm: () -> Unit,
     onRevokeDismiss: () -> Unit,
     onPurgeConfirm: () -> Unit,
@@ -320,7 +353,7 @@ private fun SettingsScreenContent(
         item(key = "account_section") {
             SectionTitle(stringResource(R.string.settings_section_account_devices))
         }
-        item(key = "account_card") { AccountCard(state = state) }
+        item(key = "account_card") { AccountCard(state = state, onOpenProfile = onOpenProfile) }
         item(key = "pending_card") {
             PendingRequestsCard(
                 state = state,
@@ -378,6 +411,13 @@ private fun SettingsScreenContent(
                 onClearAttachmentCache = onClearAttachmentCache,
                 onChangeDownloadLocation = onChangeDownloadLocation,
                 onResetDownloadLocation = onResetDownloadLocation,
+            )
+        }
+        item(key = "server_attachments_card") {
+            ServerAttachmentsCard(
+                state = state,
+                onOpenCleanup = onOpenAttachmentCleanupDialog,
+                onRetryUsage = onRetryAttachmentUsage,
             )
         }
 
@@ -457,6 +497,25 @@ private fun SettingsScreenContent(
         )
     }
 
+    state.attachmentCleanupDialog?.let { dialog ->
+        if (dialog.confirmVisible) {
+            AttachmentCleanupConfirmDialog(
+                dialog = dialog,
+                onDismiss = onDismissAttachmentCleanupConfirm,
+                onConfirm = onConfirmAttachmentCleanup,
+            )
+        } else {
+            AttachmentCleanupDialog(
+                dialog = dialog,
+                onScopeChange = onSelectAttachmentCleanupScope,
+                onRetryPreview = onRetryAttachmentCleanupPreview,
+                onRequestCleanup = onRequestAttachmentCleanupConfirm,
+                onRetryCleanup = onRetryAttachmentCleanup,
+                onDismiss = onDismissAttachmentCleanupDialog,
+            )
+        }
+    }
+
     state.pendingConfirm?.let { confirm ->
         PendingDecisionDialog(
             confirm = confirm,
@@ -477,7 +536,7 @@ private fun SectionTitle(text: String) {
 }
 
 @Composable
-private fun AccountCard(state: SettingsUiState) {
+private fun AccountCard(state: SettingsUiState, onOpenProfile: () -> Unit) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(PodSpacing.x16),
@@ -496,16 +555,38 @@ private fun AccountCard(state: SettingsUiState) {
                     color = MaterialTheme.colorScheme.onSurface,
                 )
             } else {
-                Text(
-                    text = account.nickname,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = stringResource(R.string.settings_account_id, account.accountId),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenProfile)
+                        .heightIn(min = PodSizes.minTouchTarget)
+                        .testTag(SemanticIds.SETTINGS_PROFILE_ENTRY),
+                ) {
+                    AvatarImage(
+                        avatar = account.avatar,
+                        fallbackName = account.nickname,
+                        size = PodSizes.avatarMedium,
+                    )
+                    Spacer(modifier = Modifier.width(PodSpacing.x12))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = account.nickname,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_account_id, account.accountId),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.settings_profile_entry),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
             val currentDeviceLabel = state.currentDevice?.name ?: state.currentDeviceId
                 ?: stringResource(R.string.settings_value_none)
@@ -1275,6 +1356,301 @@ private fun FilesAndCacheCard(
             }
         }
     }
+}
+
+@Composable
+private fun ServerAttachmentsCard(
+    state: SettingsUiState,
+    onOpenCleanup: () -> Unit,
+    onRetryUsage: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(PodSpacing.x16),
+            verticalArrangement = Arrangement.spacedBy(PodSpacing.x4),
+        ) {
+            Text(
+                text = stringResource(R.string.settings_attachment_cleanup_title),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            val usage = state.attachmentUsage
+            if (usage != null) {
+                Text(
+                    text = stringResource(
+                        R.string.settings_attachment_cleanup_usage,
+                        formatAttachmentCleanupBytes(usage.usedBytes),
+                        formatAttachmentCleanupBytes(usage.quotaBytes),
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.testTag(SemanticIds.SETTINGS_ATTACHMENT_CLEANUP_USAGE),
+                )
+            } else if (state.attachmentUsageLoading) {
+                Text(
+                    text = stringResource(R.string.settings_attachment_cleanup_usage_loading),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Text(
+                    text = state.attachmentUsageError?.asString()
+                        ?: stringResource(R.string.settings_attachment_cleanup_usage_unavailable),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (usage != null && state.attachmentUsageError != null) {
+                Text(
+                    text = state.attachmentUsageError.asString(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            if (state.attachmentUsageError != null) {
+                TextButton(
+                    onClick = onRetryUsage,
+                    enabled = !state.attachmentUsageLoading,
+                    modifier = Modifier
+                        .heightIn(min = PodSizes.minTouchTarget)
+                        .testTag(SemanticIds.SETTINGS_ATTACHMENT_CLEANUP_USAGE_RETRY),
+                ) {
+                    Text(stringResource(R.string.settings_attachment_cleanup_retry))
+                }
+            }
+            Text(
+                text = stringResource(R.string.settings_attachment_cleanup_attached_only_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            TextButton(
+                onClick = onOpenCleanup,
+                enabled = state.isAuthenticated && !state.loggingOut && state.attachmentCleanupDialog == null,
+                modifier = Modifier
+                    .heightIn(min = PodSizes.minTouchTarget)
+                    .testTag(SemanticIds.SETTINGS_ATTACHMENT_CLEANUP_ENTRY),
+            ) {
+                Text(stringResource(R.string.settings_attachment_cleanup_entry))
+            }
+        }
+    }
+}
+
+/**
+ * 「清理服务器附件」主弹窗：loading/error+retry → 下拉选择范围（默认 7 天外）→ count/bytes →
+ * 主按钮「清理…」（count=0 禁用）→ 普通二次确认。文案坚持「只清理已发送附件（不含上传中/待发）」；
+ * usage 是含 pending 的账号用量，不把它与 buckets 之和画等号，也不在客户端计算日期。
+ */
+@Composable
+private fun AttachmentCleanupDialog(
+    dialog: AttachmentCleanupDialogState,
+    onScopeChange: (AttachmentCleanupScope) -> Unit,
+    onRetryPreview: () -> Unit,
+    onRequestCleanup: () -> Unit,
+    onRetryCleanup: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var scopeExpanded by remember { mutableStateOf(false) }
+    val scopeLabel = stringResource(dialog.scope.labelRes())
+    val scopeDescription = stringResource(R.string.settings_attachment_cleanup_scope_current, scopeLabel)
+    AlertDialog(
+        modifier = Modifier.podAccessibilityRoot().testTag(SemanticIds.SETTINGS_ATTACHMENT_CLEANUP_DIALOG),
+        onDismissRequest = { if (!dialog.cleaning) onDismiss() },
+        title = { Text(stringResource(R.string.settings_attachment_cleanup_dialog_title)) },
+        text = {
+            Column {
+                if (dialog.loading) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(PodSizes.iconSmall), strokeWidth = PodSpacing.x2)
+                        Spacer(modifier = Modifier.width(PodSpacing.x8))
+                        Text(stringResource(R.string.settings_attachment_cleanup_preview_loading))
+                    }
+                } else if (dialog.preview == null) {
+                    dialog.error?.let { errorText ->
+                        Text(
+                            text = errorText.asString(),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag(SemanticIds.SETTINGS_ATTACHMENT_CLEANUP_ERROR),
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(PodSpacing.x8))
+                    TextButton(
+                        onClick = onRetryPreview,
+                        modifier = Modifier
+                            .heightIn(min = PodSizes.minTouchTarget)
+                            .testTag(SemanticIds.SETTINGS_ATTACHMENT_CLEANUP_RETRY),
+                    ) {
+                        Text(stringResource(R.string.settings_attachment_cleanup_retry))
+                    }
+                } else {
+                    Text(
+                        text = stringResource(R.string.settings_attachment_cleanup_scope_label),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Box {
+                        OutlinedButton(
+                            onClick = { scopeExpanded = true },
+                            enabled = !dialog.cleaning,
+                            modifier = Modifier
+                                .heightIn(min = PodSizes.minTouchTarget)
+                                .testTag(SemanticIds.SETTINGS_ATTACHMENT_CLEANUP_SCOPE)
+                                .semantics { contentDescription = scopeDescription },
+                        ) {
+                            Text(scopeLabel)
+                            Spacer(modifier = Modifier.width(PodSpacing.x8))
+                            Text("▾")
+                        }
+                        DropdownMenu(
+                            expanded = scopeExpanded,
+                            onDismissRequest = { scopeExpanded = false },
+                        ) {
+                            AttachmentCleanupScope.entries.forEach { scope ->
+                                val label = stringResource(scope.labelRes())
+                                DropdownMenuItem(
+                                    text = { Text(if (scope == dialog.scope) "$label ✓" else label) },
+                                    onClick = {
+                                        scopeExpanded = false
+                                        onScopeChange(scope)
+                                    },
+                                    enabled = !dialog.cleaning,
+                                    modifier = Modifier.testTag(
+                                        SemanticIds.settingsAttachmentCleanupScope(scope.wire),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(PodSpacing.x8))
+                    Text(
+                        text = stringResource(
+                            R.string.settings_attachment_cleanup_summary,
+                            dialog.selectedFileCount,
+                            formatAttachmentCleanupBytes(dialog.selectedBytes),
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.testTag(SemanticIds.SETTINGS_ATTACHMENT_CLEANUP_SUMMARY),
+                    )
+                    Spacer(modifier = Modifier.height(PodSpacing.x4))
+                    Text(
+                        text = stringResource(R.string.settings_attachment_cleanup_attached_only_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    dialog.error?.let { errorText ->
+                        Spacer(modifier = Modifier.height(PodSpacing.x8))
+                        Text(
+                            text = errorText.asString(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag(SemanticIds.SETTINGS_ATTACHMENT_CLEANUP_ERROR),
+                        )
+                        TextButton(
+                            onClick = onRetryCleanup,
+                            enabled = !dialog.cleaning,
+                            modifier = Modifier
+                                .heightIn(min = PodSizes.minTouchTarget)
+                                .testTag(SemanticIds.SETTINGS_ATTACHMENT_CLEANUP_RETRY),
+                        ) {
+                            Text(stringResource(R.string.settings_attachment_cleanup_retry))
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (dialog.preview != null && !dialog.loading) {
+                TextButton(
+                    onClick = onRequestCleanup,
+                    enabled = dialog.canRequestCleanup,
+                    modifier = Modifier
+                        .heightIn(min = PodSizes.minTouchTarget)
+                        .testTag(SemanticIds.SETTINGS_ATTACHMENT_CLEANUP_SUBMIT),
+                ) {
+                    Text(
+                        stringResource(
+                            if (dialog.cleaning) R.string.settings_attachment_cleanup_cleaning
+                            else R.string.settings_attachment_cleanup_action,
+                        ),
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !dialog.cleaning,
+                modifier = Modifier
+                    .heightIn(min = PodSizes.minTouchTarget)
+                    .testTag(SemanticIds.SETTINGS_ATTACHMENT_CLEANUP_CANCEL),
+            ) {
+                Text(stringResource(R.string.settings_attachment_cleanup_cancel))
+            }
+        },
+    )
+}
+
+/** 普通二次确认（非输入确认码）：显示 preview 的 count/bytes；确认/取消均在提交中禁用防双击。 */
+@Composable
+private fun AttachmentCleanupConfirmDialog(
+    dialog: AttachmentCleanupDialogState,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        modifier = Modifier.podAccessibilityRoot(),
+        onDismissRequest = { if (!dialog.cleaning) onDismiss() },
+        title = { Text(stringResource(R.string.settings_attachment_cleanup_confirm_title)) },
+        text = {
+            Column {
+                Text(
+                    text = stringResource(
+                        R.string.settings_attachment_cleanup_confirm_message,
+                        dialog.selectedFileCount,
+                        formatAttachmentCleanupBytes(dialog.selectedBytes),
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(modifier = Modifier.height(PodSpacing.x4))
+                Text(
+                    text = stringResource(R.string.settings_attachment_cleanup_attached_only_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onConfirm,
+                enabled = !dialog.cleaning,
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                modifier = Modifier
+                    .heightIn(min = PodSizes.minTouchTarget)
+                    .testTag(SemanticIds.SETTINGS_ATTACHMENT_CLEANUP_CONFIRM),
+            ) {
+                Text(
+                    stringResource(
+                        if (dialog.cleaning) R.string.settings_attachment_cleanup_cleaning
+                        else R.string.settings_attachment_cleanup_confirm_action,
+                    ),
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !dialog.cleaning,
+                modifier = Modifier
+                    .heightIn(min = PodSizes.minTouchTarget)
+                    .testTag(SemanticIds.SETTINGS_ATTACHMENT_CLEANUP_CONFIRM_CANCEL),
+            ) {
+                Text(stringResource(R.string.settings_attachment_cleanup_cancel))
+            }
+        },
+    )
 }
 
 @Composable

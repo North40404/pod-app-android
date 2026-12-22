@@ -53,6 +53,7 @@
 
     <!-- 账号与信任设备 -->
     <string name="settings_account_label">账号</string>
+    <string name="settings_profile_entry">用户资料</string>
     <string name="settings_account_logged_out">未登录</string>
     <string name="settings_account_id">账号 ID：%1$s</string>
     <string name="settings_current_device">当前设备：%1$s</string>
@@ -196,4 +197,30 @@
     <string name="settings_about_licenses">开源许可</string>
     <string name="settings_about_build_info_placeholder">开发构建（占位，待发布构建信息接入）</string>
     <string name="settings_about_licenses_placeholder">第三方开源许可清单占位（1.0 发布前补充）</string>
+
+    <!-- 服务器附件清理（task-64） -->
+    <string name="settings_attachment_cleanup_title">服务器附件</string>
+    <string name="settings_attachment_cleanup_usage">已用 %1$s / 配额 %2$s</string>
+    <string name="settings_attachment_cleanup_usage_loading">正在读取附件用量…</string>
+    <string name="settings_attachment_cleanup_usage_unavailable">已用 — / 配额 —</string>
+    <string name="settings_attachment_cleanup_usage_error">无法读取附件用量</string>
+    <string name="settings_attachment_cleanup_attached_only_hint">只清理已发送附件（不含上传中/待发）</string>
+    <string name="settings_attachment_cleanup_entry">清理服务器附件…</string>
+    <string name="settings_attachment_cleanup_dialog_title">清理服务器附件</string>
+    <string name="settings_attachment_cleanup_scope_label">清理范围</string>
+    <string name="settings_attachment_cleanup_scope_current">清理范围，当前：%1$s</string>
+    <string name="settings_attachment_cleanup_scope_older_than_7d">7 天外</string>
+    <string name="settings_attachment_cleanup_scope_within_7d">7 天内</string>
+    <string name="settings_attachment_cleanup_scope_all">全部</string>
+    <string name="settings_attachment_cleanup_summary">将清理 %1$d 个附件，释放 %2$s</string>
+    <string name="settings_attachment_cleanup_preview_loading">正在获取可清理附件…</string>
+    <string name="settings_attachment_cleanup_error_unknown">清理失败，请重试</string>
+    <string name="settings_attachment_cleanup_retry">重试</string>
+    <string name="settings_attachment_cleanup_action">清理…</string>
+    <string name="settings_attachment_cleanup_confirm_title">确认清理服务器附件</string>
+    <string name="settings_attachment_cleanup_confirm_message">将删除 %1$d 个附件（%2$s），不可恢复，且所有设备生效</string>
+    <string name="settings_attachment_cleanup_confirm_action">确认清理</string>
+    <string name="settings_attachment_cleanup_cleaning">清理中…</string>
+    <string name="settings_attachment_cleanup_cancel">取消</string>
+    <string name="settings_attachment_cleanup_done">已清理 %1$d 个附件，释放 %2$s</string>
 </resources>

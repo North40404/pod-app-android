@@ -15,10 +15,16 @@ import com.pod.app.ui.text.uiText
  * - 404 `not_found` → 附件专用「附件不存在或已被删除」（不可重试；提示可重拉消息）；
  * - 400 `invalid_request`（非法 fileId/请求）→ 附件不可用（不可重试）；
  * - `Local(STORAGE)`（缓存目录/落盘失败）→ 允许重试的本地存储文案；
+ * - `Backpressure`（FFI16 显式下载队列满）→「下载队列已满，请稍后再试」（可重试）；
  * - 其它（Transport/RateLimited/Unavailable/Internal/VersionMismatch/...）沿用通用映射；
  * - `AuthRequired` / `Cancelled` 由 [AttachmentViewModel] 静默处理，不会走到这里展示。
  */
 internal fun CoreFailure.toAttachmentUiError(): UiError = when (this) {
+    is CoreFailure.Backpressure -> UiError(
+        message = uiText(R.string.attachment_error_download_queue_full),
+        code = code,
+        retryable = true,
+    )
     is CoreFailure.Protocol -> when (code) {
         CoreErrorCodes.NOT_FOUND -> UiError(
             message = uiText(R.string.attachment_error_not_found),

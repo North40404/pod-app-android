@@ -3,7 +3,9 @@ package com.pod.app.bridge
 import com.pod.core.FfiKeyStore
 import com.pod.core.FfiSecretNamespace
 import com.pod.core.FfiSecretStore
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -74,12 +76,10 @@ internal class ClientHarness(
     refreshThrottleMs: Long = 25L,
     refreshErrorThrottleMs: Long = 25L,
     pollErrorDelayMs: Long = 5L,
-    // Backfill 测试默认用短退避（生产默认 500ms/1s，见 UniffiPodCoreClient 构造参数）。
-    backfillLimit: UInt = 100u,
-    backfillMaxRounds: Int = 10,
-    backfillMaxAttempts: Int = 3,
-    backfillRetryDelaysMs: List<Long> = listOf(5L, 10L),
     val clock: () -> Long = { System.currentTimeMillis() },
+    /** H1/FFI17 scheduler 单调时钟（测试推进 timer/wake；默认真实单调毫秒）。 */
+    val monotonicMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    dispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     val handle get() = gateway.handle
     val stores = DummyFfiStores()
@@ -99,18 +99,15 @@ internal class ClientHarness(
             clearAllFailure?.let { throw it }
             clearAllCalls += 1
         },
-        dispatcher = Dispatchers.Default,
+        dispatcher = dispatcher,
         pollIdleDelayMs = pollIdleDelayMs,
         pollMaxIdleDelayMs = pollMaxIdleDelayMs,
         pollIdleBackoffMaxMs = pollIdleBackoffMaxMs,
         pollErrorDelayMs = pollErrorDelayMs,
         refreshThrottleMs = refreshThrottleMs,
         refreshErrorThrottleMs = refreshErrorThrottleMs,
-        backfillLimit = backfillLimit,
-        backfillMaxRounds = backfillMaxRounds,
-        backfillMaxAttempts = backfillMaxAttempts,
-        backfillRetryDelaysMs = backfillRetryDelaysMs,
         clock = clock,
+        monotonicMs = monotonicMs,
     )
 
     val log = EventLog(client)
@@ -129,3 +126,81 @@ internal class ClientHarness(
 internal inline fun <reified T : CoreEvent> EventLog.countOf(): Int = events.count { it is T }
 
 internal inline fun <reified T : CoreEvent> EventLog.ofType(): List<T> = events.filterIsInstance<T>()
+
+/** H1/FFI17 adapter 测试用脚本化 scheduler fake（next poll 队列 + report effects 队列；act 后才发布 poll）。 */
+/** 脚本化 FFI17 fake：next 按队列返回 poll，report 按队列返回 effects。 */
+internal class SyncSchedulerScript(private val h: ClientHarness) {
+    val nextPolls = ConcurrentLinkedQueue<SyncSchedulerPoll>()
+    val backfillEffects = ConcurrentLinkedQueue<List<SyncSchedulerEffect>>()
+    val backfillErrorEffects = ConcurrentLinkedQueue<List<SyncSchedulerEffect>>()
+    val warmEffects = ConcurrentLinkedQueue<List<SyncSchedulerEffect>>()
+    val warmErrorEffects = ConcurrentLinkedQueue<List<SyncSchedulerEffect>>()
+    @Volatile
+    private var armed = false
+
+    init {
+        // 先不发布 next poll：测试把 action/effects/handler 全部装好后再 arm+wake，避免 worker 抢先 poll 半个脚本。
+        h.handle.syncSchedulerNextHandler = {
+            if (armed) nextPolls.poll() ?: SyncSchedulerPoll() else SyncSchedulerPoll()
+        }
+        h.handle.syncSchedulerReportBackfillHandler = { _, _, _ ->
+            backfillEffects.poll() ?: emptyList()
+        }
+        h.handle.syncSchedulerReportBackfillErrorHandler = { _, _, _ ->
+            backfillErrorEffects.poll() ?: emptyList()
+        }
+        h.handle.syncSchedulerReportWarmHandler = { _, _, _ ->
+            warmEffects.poll() ?: emptyList()
+        }
+        h.handle.syncSchedulerReportWarmErrorHandler = { _, _, _ ->
+            warmErrorEffects.poll() ?: emptyList()
+        }
+    }
+
+    fun arm() {
+        armed = true
+    }
+
+    fun backfillAction(
+        jobId: Long,
+        conversationId: String = "c1",
+        afterSeq: Long = 1L,
+        untilSeq: Long = 3L,
+        limit: Int = 100,
+        round: Int = 1,
+        attempt: Int = 1,
+    ) {
+        nextPolls += SyncSchedulerPoll(
+            action = SyncSchedulerAction(
+                jobId = jobId,
+                kind = SyncSchedulerKind.BACKFILL,
+                conversationId = conversationId,
+                afterSeq = afterSeq,
+                untilSeq = untilSeq,
+                limit = limit,
+                round = round,
+                attempt = attempt,
+            ),
+        )
+    }
+
+    fun warmAction(
+        jobId: Long,
+        conversationId: String = "c1",
+        generation: Long = 7L,
+    ) {
+        nextPolls += SyncSchedulerPoll(
+            action = SyncSchedulerAction(
+                jobId = jobId,
+                kind = SyncSchedulerKind.WARM_START,
+                conversationId = conversationId,
+                afterSeq = 0L,
+                untilSeq = 0L,
+                limit = 0,
+                round = 0,
+                attempt = 1,
+                generation = generation,
+            ),
+        )
+    }
+}

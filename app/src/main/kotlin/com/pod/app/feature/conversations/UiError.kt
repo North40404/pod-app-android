@@ -65,6 +65,7 @@ fun CoreFailure.userMessage(): UiMessage = when (this) {
  */
 private fun protocolUserMessage(code: String, serverMessage: String): UiMessage = when (code) {
     CoreErrorCodes.EMPTY_MESSAGE -> uiText(R.string.conversations_error_empty_message)
+    CoreErrorCodes.INVALID_REPLY -> uiText(R.string.conversations_error_invalid_reply)
     CoreErrorCodes.TEXT_TOO_LONG -> uiText(R.string.conversations_error_text_too_long)
     CoreErrorCodes.INVALID_CLIENT_MSG_ID -> uiText(R.string.conversations_error_invalid_client_msg_id)
     CoreErrorCodes.INVALID_LIMIT -> uiText(R.string.conversations_error_invalid_limit)
@@ -73,6 +74,16 @@ private fun protocolUserMessage(code: String, serverMessage: String): UiMessage 
     CoreErrorCodes.RATE_LIMITED -> uiText(R.string.conversations_error_rate_limited)
     CoreErrorCodes.UNAVAILABLE -> uiText(R.string.conversations_error_unavailable)
     CoreErrorCodes.INTERNAL -> uiText(R.string.conversations_error_server_internal)
+    // 群聊一期（group-chat-contract v1 §6）；页面/操作都经 toUiError 映射到本地资源文案。
+    CoreErrorCodes.INVALID_GROUP_NAME -> uiText(R.string.group_error_invalid_group_name)
+    CoreErrorCodes.INVALID_MEMBER -> uiText(R.string.group_error_invalid_member)
+    CoreErrorCodes.NOT_GROUP_OWNER -> uiText(R.string.group_error_not_group_owner)
+    CoreErrorCodes.CANNOT_REMOVE_OWNER -> uiText(R.string.group_error_cannot_remove_owner)
+    CoreErrorCodes.AGENT_INVITE_DISABLED -> uiText(R.string.group_error_agent_invite_disabled)
+    CoreErrorCodes.GROUP_NOT_FOUND -> uiText(R.string.group_error_group_not_found)
+    CoreErrorCodes.ALREADY_MEMBER -> uiText(R.string.group_error_already_member)
+    CoreErrorCodes.MEMBER_LIMIT_EXCEEDED -> uiText(R.string.group_error_member_limit_exceeded)
+    CoreErrorCodes.FORBIDDEN_ROLE -> uiText(R.string.group_error_forbidden_role)
     else -> ProtocolErrorText.base(code) ?: ProtocolErrorText.unknown(
         code = code,
         formatRes = R.string.conversations_error_request_failed,

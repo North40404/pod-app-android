@@ -38,12 +38,27 @@ data class ConversationMember(
     val role: MemberRole,
     val displayName: String = "",
     val avatar: String? = null,
+    val joinedAt: Long = 0L,
+)
+
+/** 群设置完整快照（来自 `Conversation.settings` 单一来源；仅 group 的摘要会带非空值）。 */
+data class GroupSettings(
+    val userInvitePolicy: String,
+    val agentInviteEnabled: Boolean,
+    val maxMembers: Long,
+)
+
+/** 群设置 patch（None/null = 不改该字段，不发送）。 */
+data class GroupSettingsPatch(
+    val userInvitePolicy: String? = null,
+    val agentInviteEnabled: Boolean? = null,
 )
 
 /**
  * 会话列表行（字段对齐 pod-core `db::Conversation` 的展示子集）。
  *
- * - 排序由 core 决定：置顶优先、`lastMessageAt` 倒序；UI 不要重排；
+ * - 排序唯一 owner = core：`hidden_at ASC NULLS FIRST → pinned_at IS NOT NULL DESC → pinned_at DESC →
+ *   lastMessageAt DESC → conversationId ASC`；host/UI 不得重排普通行（H4）；
  * - [unreadCount] 服务端为权威、本地派生；UI 的 `99+` 自行格式化；
  * - [readSeq] 本机已读游标（只进不退），`unreadCount` 由它和消息派生；
  * - [draftText] / [muted] / [pinnedAt] 为本地状态。
@@ -63,6 +78,8 @@ data class ConversationSummary(
     val pinnedAt: Long? = null,
     val updatedAt: Long = 0L,
     val members: List<ConversationMember> = emptyList(),
+    /** 群设置（仅 group Some；来自 core `Conversation.settings`，不另存一份）。 */
+    val settings: GroupSettings? = null,
 )
 
 /** 消息发送者快照（`system` 消息的 [id] 为 `null`）。 */
@@ -138,6 +155,8 @@ data class Message(
     val attachments: List<AttachmentInfo> = emptyList(),
     val mentions: List<MemberRef> = emptyList(),
     val replyToId: String? = null,
+    /** 引用目标的 seq（协议 replyTo.seq 的本地持久镜像）；与 replyToId 成对；旧数据/未回填可为 null。 */
+    val replyToSeq: Long? = null,
 ) {
     /** 是否尚未结算的乐观行（`seq == 0`）。 */
     val isOptimistic: Boolean get() = seq <= 0L

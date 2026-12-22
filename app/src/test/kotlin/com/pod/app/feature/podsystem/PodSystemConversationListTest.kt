@@ -19,9 +19,11 @@ import kotlinx.coroutines.yield
 /**
  * 会话列表 + Pod系统 store 的集成测试（Fake core 提供真实种子会话 c1/c2；store 用可控的
  * PodSystemTestClient/时钟）：
- * - 已认证时系统行始终存在（空线程亦然），标题精确「Pod系统」，不置顶，按普通会话时间排序；
+ * - 已认证时系统行始终存在（空线程亦然），标题精确「Pod系统」，永不置顶；
+ * - H4：普通行顺序只来自 core canonical 快照；系统行仅在 pinned 段后按 lastMessageAt 单行插入
+ *   （相等时间普通行在前），不越过 pinned；
  * - 系统行的未读/最近活动/预览随 DeviceRequest 事件与 markRead 更新，并计入标题总未读；
- * - `ConversationChanged` 到来时仍按「置顶优先、其余 lastMessageAt 倒序」重排（含系统行）；
+ * - `ConversationsChanged` 重新加载 core 快照后，mergeSystem 只插 system 不重排普通行；
  * - 登出移除系统行；重新认证恢复（持久化）。
  */
 class PodSystemConversationListTest {
@@ -176,4 +178,46 @@ class PodSystemConversationListTest {
             fake.stop()
         }
     }
+
+    @Test
+    fun `pod system is inserted after pinned prefix even when its activity is newest`() = runBlocking {
+        val scope = testScope()
+        val fake = startedClient()
+        val pod = podClient()
+        var clock = 1_760_003_000_000L
+        val store = PodSystemStore(pod, InMemoryPodSystemStorage(), scope, now = { clock })
+        try {
+            val vm = ConversationsViewModel(client = fake, externalScope = scope, podSystem = store)
+            fake.setPinnedAtForTest("c2", pinnedAt = 100L)
+            assertEquals(
+                listOf("c2", "c1", "pod_system"),
+                vm.state.value.conversations.map { it.conversationId },
+                "c2 pinned 在前；c1 时间 > 系统 0；system 末位",
+            )
+
+            // 系统活动最新（1_760_003_000_000 > c1 lastMessageAt），仍只能插在 pinned 段之后。
+            pod.emit(
+                deviceRequestEvent(
+                    requestId = "dr-pinned-boundary",
+                    expiresAt = clock + 600_000L,
+                    serverTime = clock,
+                ),
+            )
+            val state = vm.state.value
+            assertEquals(listOf("c2", "pod_system", "c1"), state.conversations.map { it.conversationId })
+            assertNull(state.conversations.single { it.conversationId == "pod_system" }.pinnedAt, "PodSystem 永不置顶")
+            assertEquals("c2", state.conversations.first().conversationId)
+            assertEquals("pod_system", state.conversations[1].conversationId)
+            assertEquals(100L, state.conversations.first().pinnedAt)
+
+            // 新 pin c1(pinned_at=200) → pinned 组按 pinned_at DESC [c1,c2]；全 pinned → system 末尾。
+            fake.setPinnedAtForTest("c1", pinnedAt = 200L)
+            assertEquals(listOf("c1", "c2", "pod_system"), vm.state.value.conversations.map { it.conversationId })
+        } finally {
+            store.close()
+            scope.cancel()
+            fake.stop()
+        }
+    }
+
 }

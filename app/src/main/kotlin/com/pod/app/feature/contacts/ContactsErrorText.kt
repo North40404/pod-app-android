@@ -37,6 +37,7 @@ internal fun CoreFailure.toContactsMessage(): UiMessage? = when (this) {
     is CoreFailure.Protocol -> when (code) {
         CoreErrorCodes.INVALID_AGENT_NAME ->
             uiText(R.string.contacts_error_invalid_agent_name, AgentInputRules.MAX_NAME_CHARS)
+        CoreErrorCodes.INVALID_AVATAR -> uiText(R.string.contacts_error_invalid_avatar)
         CoreErrorCodes.INVALID_VISIBILITY -> uiText(R.string.contacts_error_invalid_visibility)
         CoreErrorCodes.AGENT_NOT_FOUND -> uiText(R.string.contacts_error_agent_not_found)
         CoreErrorCodes.AGENT_LIMIT_REACHED -> uiText(R.string.contacts_error_agent_limit)

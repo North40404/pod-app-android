@@ -4,6 +4,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.pod.app.R
 import com.pod.app.bridge.AttachmentDownload
+import com.pod.app.bridge.AttachmentDownloadClass
+import com.pod.app.bridge.AttachmentDownloadOrigin
 import com.pod.app.bridge.AttachmentDownloadProgress
 import com.pod.app.bridge.AttachmentInfo
 import com.pod.app.bridge.CoreException
@@ -41,9 +43,16 @@ import kotlinx.coroutines.withContext
  * # 状态机与关键约定
  * - 图片**进入可见**时自动下载：仅 `kind=="chat"` 且 `size in 1..5MiB`（[AttachmentLogic.autoDownloadEligible]）；
  *   更大的图片或 `size<=0` 由用户点击下载；文件卡主体点击走 [onAttachmentPreviewClick]，右侧下载/重试入口仍走下载；
- * - 共享传输（A-01）：同 `fileId` 同时只有一个 [inFlight] 尝试；文件卡下载、图片查看器与文本预览共用
- *   同一网络下载/结果，后来的订阅不新建 handle。预览单独发起不写 [AttachmentState]；若已有下载则复用。
- *   文件点击下载时记入 [pendingFileActions]，就绪后自动弹动作；
+ * - 多订阅 UI 聚合（task-71 / FFI16）：同 `fileId` 只有一份 [inFlight] 尝试（状态/outcome 聚合），
+ *   但**每个 purpose/class/origin 都向 core 登记自己的 subscription/handle**（不再由 VM 做网络 single-flight）；
+ *   core DownloadManager 负责同 key join/promote（origin 固定首次来源，不升级）。同 (purpose, class, origin)
+ *   活跃订阅去重；预览单独发起不写 [AttachmentState]；若已有下载则仍登记自己的 Interactive 订阅并共享 outcome。
+ *   文件点击下载时记入 [pendingFileActions]，就绪后自动弹动作。
+ * - 来源/class：可见图片自动加载 = INTERACTIVE + AUTO_PREFETCH（best-effort，超水位/Backpressure 静默不 Failed）；
+ *   点击 Preview/Download/Save/重试 = EXPLICIT；文件卡下载 = CHAT_ATTACH，预览/图片 = INTERACTIVE。
+ *   显式 QueueFull → 可重试「下载队列已满，请稍后再试」。
+ * - FFI16 ack：成功订阅在 READY/fanout（CARD）或文本 decode/Reader Ready（PREVIEW）后 ackProcessed；
+ *   失败/取消不 ack。取消整 attempt 取消其全部存活订阅；关 reader 只取消 preview 订阅、不误伤文件卡订阅。
  * - 进度/取消：DOWNLOADING 的 [AttachmentState.downloadProgress] 由 [startProgressPolling] 按
  *   [progressPollIntervalMs] 节流读取 bridge 快照，只替换该 `fileId` 的状态；[onCancelDownload] 调
  *   bridge `cancel()` 并立即静默回 IDLE；取消/离页/代次变化后的旧尝试结果按 attempt 身份丢弃，
@@ -109,10 +118,50 @@ class AttachmentViewModel(
         data class Failed(val error: UiError) : TransferOutcome
     }
 
-    private class DownloadAttempt(val fileId: String) {
+    /** UI 消费目的：Card = 文件卡/查看器/自动图片（成功→READY）；Preview = 文本阅读器（成功→decode→Reader Ready）。 */
+    private enum class DownloadPurpose { CARD, PREVIEW }
+
+    /**
+     * 一个 FFI subscription（同 key 可多条，purpose/class/origin 不同）：每个订阅有自己的句柄/await。
+     * `DownloadAttempt` 是它们在本会话 UI 层的聚合（单 fileId 一份状态+outcome），不是网络单飞权威。
+     *
+     * ack：FFI16 成功订阅须在宿主处理完成后 ackProcessed；本类用 [succeeded]+[ackGate] 控制时机：
+     * CARD 在 READY/fanout 后，PREVIEW 在 decode/+Reader Ready 后。
+     */
+    private class DownloadSubscription(
+        val purpose: DownloadPurpose,
+        val downloadClass: AttachmentDownloadClass,
+        val origin: AttachmentDownloadOrigin,
+    ) {
         @Volatile
         var handle: AttachmentDownload? = null
 
+        @Volatile
+        var job: Job? = null
+
+        @Volatile
+        var cancelRequested: Boolean = false
+
+        @Volatile
+        var done: Boolean = false
+
+        @Volatile
+        var succeeded: Boolean = false
+
+        @Volatile
+        var acked: Boolean = false
+
+        /** CARD：共享成功处理完成后 complete；PREVIEW：decode/Reader Ready（或提前关闭）后 complete。 */
+        val ackGate = CompletableDeferred<Unit>()
+    }
+
+    /**
+     * UI 聚合尝试（同 fileId 一份）：可包含多个 core scheduler 订阅（如 auto 可见 + 后续 Explicit、
+     * ChatAttach 文件卡 + Interactive 预览）。**不再作为网络 single-flight 的闸门**——同 key 新用途
+     * 仍必须向 core 登记（否则跨类 promotion / join 语义不生效；**origin 固定首次来源，不升级**）；
+     * 是否合并网络由 FFI DownloadManager 决定。
+     */
+    private class DownloadAttempt(val fileId: String) {
         @Volatile
         var pollJob: Job? = null
 
@@ -123,8 +172,41 @@ class AttachmentViewModel(
         @Volatile
         var cardSubscribed: Boolean = false
 
+        @Volatile
+        var finished: Boolean = false
+
+        /** 成功完成共享处理（READY/fanout）后置 true，用于迟到成功的订阅 ack。 */
+        @Volatile
+        var succeededProcessed: Boolean = false
+
         /** 只完成一次；由实际驱动传输的协程、取消者或 finally 补上 Cancelled。 */
         val outcome = CompletableDeferred<TransferOutcome>()
+
+        private val lock = Any()
+        private val subscriptions = ArrayList<DownloadSubscription>()
+
+        /** 同 (class, origin) 且有活跃订阅 → 复用；否则登记新订阅。 */
+        fun addIfAbsent(sub: DownloadSubscription): Pair<DownloadSubscription, Boolean> = synchronized(lock) {
+            if (finished || outcome.isCompleted) {
+                sub to false
+            } else {
+                val existing = subscriptions.firstOrNull {
+                    !it.done && !it.cancelRequested &&
+                        it.purpose == sub.purpose &&
+                        it.downloadClass == sub.downloadClass && it.origin == sub.origin
+                }
+                if (existing != null) existing to false else {
+                    subscriptions += sub
+                    sub to true
+                }
+            }
+        }
+
+        fun snapshot(): List<DownloadSubscription> = synchronized(lock) { subscriptions.toList() }
+
+        fun hasActiveSubscriptions(): Boolean = synchronized(lock) {
+            subscriptions.any { !it.done && !it.cancelRequested }
+        }
     }
 
     /** 同一 fileId 的共享传输（下载与预览共用；并发去重；轮询协程会并发读取，用 CHM）。 */
@@ -134,6 +216,10 @@ class AttachmentViewModel(
     private class PreviewLoad {
         @Volatile
         var attempt: DownloadAttempt? = null
+
+        /** 本预览专属 subscription（Interactive + Explicit）；关 reader 只取消它，不误伤文件卡订阅。 */
+        @Volatile
+        var subscription: DownloadSubscription? = null
 
         @Volatile
         var cancelRequested: Boolean = false
@@ -164,9 +250,21 @@ class AttachmentViewModel(
             AttachmentTransfer.READY -> {
                 if (current.imageDecodeFailed) return
                 if (cache.isValidCopy(attachment.fileId, attachment.size)) return
-                ensureLocal(attachment, openActionsWhenReady = false, retryFailed = false)
+                ensureLocal(
+                    attachment,
+                    openActionsWhenReady = false,
+                    retryFailed = false,
+                    downloadClass = AttachmentDownloadClass.INTERACTIVE,
+                    origin = AttachmentDownloadOrigin.AUTO_PREFETCH,
+                )
             }
-            AttachmentTransfer.IDLE -> ensureLocal(attachment, openActionsWhenReady = false, retryFailed = false)
+            AttachmentTransfer.IDLE -> ensureLocal(
+                attachment,
+                openActionsWhenReady = false,
+                retryFailed = false,
+                downloadClass = AttachmentDownloadClass.INTERACTIVE,
+                origin = AttachmentDownloadOrigin.AUTO_PREFETCH,
+            )
         }
     }
 
@@ -185,12 +283,24 @@ class AttachmentViewModel(
             // 查看器与动作弹窗互斥：打开查看器后，之前下载完成留下的 pending 动作不再适用。
             pendingFileActions.clear()
             _state.update { it.copy(viewer = AttachmentViewer(attachment), fileActions = null) }
-            ensureLocal(attachment, openActionsWhenReady = false, retryFailed = false)
+            ensureLocal(
+                attachment,
+                openActionsWhenReady = false,
+                retryFailed = false,
+                downloadClass = AttachmentDownloadClass.INTERACTIVE,
+                origin = AttachmentDownloadOrigin.EXPLICIT,
+            )
             return
         }
         val current = stateOf(attachment.fileId)
         val retryAllowed = current.transfer != AttachmentTransfer.FAILED || current.error?.retryable == true
-        ensureLocal(attachment, openActionsWhenReady = true, retryFailed = retryAllowed)
+        ensureLocal(
+            attachment,
+            openActionsWhenReady = true,
+            retryFailed = retryAllowed,
+            downloadClass = AttachmentDownloadClass.CHAT_ATTACH,
+            origin = AttachmentDownloadOrigin.EXPLICIT,
+        )
     }
 
     /**
@@ -203,6 +313,12 @@ class AttachmentViewModel(
             attachment,
             openActionsWhenReady = !AttachmentLogic.isImageAttachment(attachment),
             retryFailed = true,
+            downloadClass = if (AttachmentLogic.isImageAttachment(attachment)) {
+                AttachmentDownloadClass.INTERACTIVE
+            } else {
+                AttachmentDownloadClass.CHAT_ATTACH
+            },
+            origin = AttachmentDownloadOrigin.EXPLICIT,
         )
     }
 
@@ -251,10 +367,25 @@ class AttachmentViewModel(
         _state.update { it.copy(reader = null) }
     }
 
-    /** 释放一个预览需求：没有文件卡下载订阅时才取消底层共享传输。 */
+    /**
+     * 释放一个预览需求：有文件卡订阅时只取消本预览的 Interactive subscription（其他订阅继续）；
+     * 无文件卡订阅时取消整个 UI attempt（对应 core 最后一个订阅者取消才中止 transfer）。
+     */
     private fun releasePreviewLoad(load: PreviewLoad) {
         load.cancelRequested = true
         val attempt = load.attempt ?: return
+        val sub = load.subscription
+        if (sub != null) {
+            if (!sub.done && !sub.cancelRequested) {
+                sub.cancelRequested = true
+                sub.handle?.cancel()
+            }
+            // 关键（task-74）：即使预览订阅已经成功/done，关闭 reader 也仍必须 completeAckGate + tryAck。
+            // 否则「outcome 已 Success、PREVIEW succeeded=true、performPreviewLoad 尚未 resume」时关 reader
+            // 会永远无人 ack → core finish_success 等 ack，Interactive permit/队列卡死。
+            sub.completeAckGate()
+            sub.tryAckProcessed()
+        }
         if (!attempt.cardSubscribed) cancelAttempt(attempt)
     }
 
@@ -278,6 +409,7 @@ class AttachmentViewModel(
 
     private suspend fun performPreviewLoad(load: PreviewLoad, attachment: AttachmentInfo) {
         val fileId = attachment.fileId
+        var networkSucceeded = false
         try {
             if (load.cancelRequested || previewLoad !== load) return
             // 已缓存直接读；未缓存加入同一个 fileId 的共享传输（不新建第二个 handle、不写 files 状态）。
@@ -285,7 +417,7 @@ class AttachmentViewModel(
                 val outcome = acquirePreviewTransfer(load, attachment).outcome.await()
                 if (previewLoad !== load) return
                 when (outcome) {
-                    TransferOutcome.Success -> Unit
+                    TransferOutcome.Success -> networkSucceeded = true
                     TransferOutcome.Cancelled -> {
                         handlePreviewFailure(load, attachment, CoreFailure.Cancelled)
                         return
@@ -336,22 +468,46 @@ class AttachmentViewModel(
             failPreview(load, attachment, AttachmentErrors.previewReadFailed())
         } finally {
             if (previewLoad === load) previewLoad = null
+            if (networkSucceeded) {
+                // FFI16：预览订阅的网络成功之后，等 decode/preview 渲染完成（或 reader 已关闭）再 ack。
+                load.subscription?.let { sub ->
+                    sub.completeAckGate()
+                    sub.tryAckProcessed()
+                }
+            }
         }
     }
 
-    /** 预览取共享传输：已有 fileId（不管是文件卡下载还是别的加载）就直接加入，否则创建仅预览订阅的传输。 */
+    /**
+     * 预览取共享 UI attempt：已有 fileId（文件卡/其它加载）也**仍向 core 登记** Interactive + Explicit
+     * 订阅（同 class/origin 去重），让 core 做 join/promote；**origin 固定首次来源，不做升级**；
+     * 只有 UI outcome 由 attempt 聚合。
+     */
     private fun acquirePreviewTransfer(load: PreviewLoad, attachment: AttachmentInfo): DownloadAttempt {
         val fileId = attachment.fileId
         while (true) {
             val existing = inFlight[fileId]
             if (existing != null) {
                 load.attempt = existing
+                load.subscription = addSubscription(
+                    existing,
+                    attachment,
+                    DownloadPurpose.PREVIEW,
+                    AttachmentDownloadClass.INTERACTIVE,
+                    AttachmentDownloadOrigin.EXPLICIT,
+                )
                 return existing
             }
             val attempt = DownloadAttempt(fileId)
             if (inFlight.putIfAbsent(fileId, attempt) == null) {
                 load.attempt = attempt
-                launchTransfer(attempt, attachment)
+                load.subscription = addSubscription(
+                    attempt,
+                    attachment,
+                    DownloadPurpose.PREVIEW,
+                    AttachmentDownloadClass.INTERACTIVE,
+                    AttachmentDownloadOrigin.EXPLICIT,
+                )
                 return attempt
             }
         }
@@ -578,17 +734,21 @@ class AttachmentViewModel(
      *
      * @param openActionsWhenReady 仅非图片点击时 true：就绪后弹动作弹窗（并发中先登记 pending）。
      * @param retryFailed FAILED 时是否允许重试；查看器/图片卡片点击（false）只展示错误，等用户点重试。
+     * @param downloadClass core scheduler 类：可见图片自动/预览 Interactive，文件卡下载 ChatAttach。
+     * @param origin 自动可见图片 AUTO_PREFETCH；点击/重试/缓存恢复等用户操作 EXPLICIT。
      */
     private fun ensureLocal(
         attachment: AttachmentInfo,
         openActionsWhenReady: Boolean,
         retryFailed: Boolean,
+        downloadClass: AttachmentDownloadClass,
+        origin: AttachmentDownloadOrigin,
     ) {
         val fileId = attachment.fileId
         val active = inFlight[fileId]
         if (active != null) {
             if (openActionsWhenReady) pendingFileActions += fileId
-            attachCardConsumer(active, attachment)
+            attachCardConsumer(active, attachment, downloadClass, origin)
             return
         }
         val current = stateOf(fileId)
@@ -597,7 +757,7 @@ class AttachmentViewModel(
                 if (current.imageDecodeFailed) {
                     if (!retryFailed) return
                     cache.delete(fileId)
-                    startDownload(attachment, openActionsWhenReady)
+                    startDownload(attachment, openActionsWhenReady, downloadClass, origin)
                 } else if (cache.isValidCopy(fileId, attachment.size)) {
                     if (openActionsWhenReady) {
                         _state.update { current ->
@@ -607,27 +767,37 @@ class AttachmentViewModel(
                         }
                     }
                 } else {
-                    // READY 但缓存文件丢失/长度不符（外部清理/LRU）：重新下载。
-                    startDownload(attachment, openActionsWhenReady)
+                    // READY 但缓存文件丢失/长度不符（外部清理/LRU）：重新下载（按本次入口的 class/origin）。
+                    startDownload(attachment, openActionsWhenReady, downloadClass, origin)
                 }
             }
             AttachmentTransfer.DOWNLOADING -> {
                 if (openActionsWhenReady) pendingFileActions += fileId
             }
             AttachmentTransfer.FAILED -> {
-                if (retryFailed) startDownload(attachment, openActionsWhenReady)
+                if (retryFailed) startDownload(attachment, openActionsWhenReady, downloadClass, origin)
             }
-            AttachmentTransfer.IDLE -> startDownload(attachment, openActionsWhenReady)
+            AttachmentTransfer.IDLE -> startDownload(attachment, openActionsWhenReady, downloadClass, origin)
         }
     }
 
-    /** 文件卡入口：首次创建订阅卡状态/进度的 attempt；若已有预览传输则直接加入，不再开第二个 handle。 */
-    private fun startDownload(attachment: AttachmentInfo, openActionsWhenReady: Boolean) {
+    /** 文件卡入口：创建 UI attempt + 本入口的 class/origin subscription；已有 attempt 也仍向 core 登记。 */
+    private fun startDownload(
+        attachment: AttachmentInfo,
+        openActionsWhenReady: Boolean,
+        downloadClass: AttachmentDownloadClass,
+        origin: AttachmentDownloadOrigin,
+    ) {
         val fileId = attachment.fileId
         if (openActionsWhenReady) pendingFileActions += fileId
+        val existing = inFlight[fileId]
+        if (existing != null) {
+            attachCardConsumer(existing, attachment, downloadClass, origin)
+            return
+        }
         val attempt = DownloadAttempt(fileId).also { it.cardSubscribed = true }
         if (inFlight.putIfAbsent(fileId, attempt) != null) {
-            attachCardConsumer(inFlight[fileId]!!, attachment)
+            attachCardConsumer(inFlight[fileId]!!, attachment, downloadClass, origin)
             return
         }
         _state.update { current ->
@@ -641,15 +811,28 @@ class AttachmentViewModel(
                     ),
             )
         }
-        launchTransfer(attempt, attachment)
+        addSubscription(attempt, attachment, DownloadPurpose.CARD, downloadClass, origin)
+        startProgressPollingIfNeeded(attempt)
     }
 
-    /** 预览先发起时，文件卡下载把自己订阅到同一传输：补 DOWNLOADING 状态、进度与轮询。 */
-    private fun attachCardConsumer(attempt: DownloadAttempt, attachment: AttachmentInfo) {
-        if (attempt.cardSubscribed) return
+    /**
+     * 预览先发起时文件卡加入：补 DOWNLOADING 状态/进度/轮询，并且**仍向 core 登记文件卡 class**
+     * （ChatAttach + Explicit）；若 attempt 已有同 class/origin 订阅则去重。
+     * auto 已下载的图片被点击时也走这里：新增 Interactive + Explicit 订阅 join 同一 transfer
+     * （B9：origin 固定首次来源=AUTO_PREFETCH，不升级）。
+     */
+    private fun attachCardConsumer(
+        attempt: DownloadAttempt,
+        attachment: AttachmentInfo,
+        downloadClass: AttachmentDownloadClass,
+        origin: AttachmentDownloadOrigin,
+    ) {
+        if (attempt.cardSubscribed) {
+            addSubscription(attempt, attachment, DownloadPurpose.CARD, downloadClass, origin)
+            return
+        }
         attempt.cardSubscribed = true
-        val handle = attempt.handle
-        val initialProgress = handle?.progress() ?: AttachmentDownloadProgress(received = 0L, total = null)
+        val initialProgress = attempt.bestProgress()
         _state.update { current ->
             if (inFlight[attempt.fileId] !== attempt) current
             else current.copy(
@@ -662,85 +845,162 @@ class AttachmentViewModel(
                     ),
             )
         }
-        if (handle != null && !attempt.cancelRequested) startProgressPollingIfNeeded(attempt, handle)
+        addSubscription(attempt, attachment, DownloadPurpose.CARD, downloadClass, origin)
+        startProgressPollingIfNeeded(attempt)
     }
 
-    /** 同一个 fileId 只有一个底层传输；成功/失败/取消都通过 attempt.outcome 共享给所有订阅者。 */
-    private fun launchTransfer(attempt: DownloadAttempt, attachment: AttachmentInfo) {
-        scope.launch {
-            try {
-                performTransfer(attempt, attachment)
-            } finally {
-                attempt.pollJob?.cancel()
-                attempt.pollJob = null
-                // 只有仍是当前尝试才移除；取消后立即重下时旧任务不能清掉新尝试。
-                inFlight.remove(attempt.fileId, attempt)
-                attempt.outcome.complete(TransferOutcome.Cancelled)
-            }
+    /**
+     * 向 core 登记一个订阅；同 attempt 内 (class, origin) 活跃重复则去重。
+     * 只有拿到该订阅自己的 [AttachmentDownload] 句柄后才 await；多个订阅共享 attempt.outcome。
+     */
+    private fun addSubscription(
+        attempt: DownloadAttempt,
+        attachment: AttachmentInfo,
+        purpose: DownloadPurpose,
+        downloadClass: AttachmentDownloadClass,
+        origin: AttachmentDownloadOrigin,
+    ): DownloadSubscription? {
+        if (attempt.finished || attempt.cancelRequested) return null
+        val candidate = DownloadSubscription(purpose, downloadClass, origin)
+        val (subscription, added) = attempt.addIfAbsent(candidate)
+        if (added) {
+            subscription.job = scope.launch { runSubscription(attempt, attachment, subscription) }
         }
+        return subscription
     }
 
-    private suspend fun performTransfer(attempt: DownloadAttempt, attachment: AttachmentInfo) {
-        val fileId = attempt.fileId
-        val expectedSize = attachment.size
-        if (attempt.cancelRequested) return
-        if (cache.isValidCopy(fileId, expectedSize)) {
-            finishTransferSuccess(attempt, attachment, fromCache = true)
-            return
+    private fun DownloadSubscription.completeAckGate() {
+        ackGate.complete(Unit)
+    }
+
+    /** FFI16：成功订阅在宿主处理完成后只 ack 一次（失败/取消不调用）。 */
+    private fun DownloadSubscription.tryAckProcessed() {
+        if (acked || !succeeded || !ackGate.isCompleted) return
+        synchronized(this) {
+            if (acked || !succeeded || !ackGate.isCompleted) return
+            acked = true
         }
         try {
-            // 校验 fileId + 建缓存目录后立即返回句柄；真正等待结果由 awaitResult（不阻塞调用线程）。
-            val handle = cache.startDownload(attachment)
-            attempt.handle = handle
-            if (attempt.cancelRequested) handle.cancel()
-            if (!attempt.cancelRequested && attempt.cardSubscribed) startProgressPollingIfNeeded(attempt, handle)
+            handle?.ackProcessed()
+        } catch (_: RuntimeException) {
+            // 结果已经交付；ack 失败不改变 UI 状态（core 的 handle drop 兜底）。
+        }
+    }
+
+    /** 一条 FFI subscription 的等待流程；成功/失败都只通过 attempt 聚合一次。 */
+    private suspend fun runSubscription(
+        attempt: DownloadAttempt,
+        attachment: AttachmentInfo,
+        subscription: DownloadSubscription,
+    ) {
+        val fileId = attempt.fileId
+        try {
+            if (attempt.finished || attempt.cancelRequested || subscription.cancelRequested) return
+            if (cache.isValidCopy(fileId, attachment.size)) {
+                subscription.done = true
+                completeAttemptSuccess(attempt, attachment, fromCache = true)
+                return
+            }
+            // 每个 subscription 单独向 core 登记（FFI16）：同 key 是否 single-flight 由 DownloadManager 决定。
+            val handle = cache.startDownload(attachment, subscription.downloadClass, subscription.origin)
+            subscription.handle = handle
+            if (subscription.cancelRequested || attempt.cancelRequested || attempt.finished) {
+                handle.cancel()
+                return
+            }
+            if (attempt.cardSubscribed) startProgressPollingIfNeeded(attempt)
             val reportedBytes = handle.awaitResult()
-            // 取消/被同 fileId 新尝试取代后，旧结果一律丢弃（不串状态/不弹动作）。
+            subscription.succeeded = true
+            subscription.done = true
+            if (attempt.outcome.isCompleted) {
+                // 共享结果已先被其它订阅处理：CARD 的 READY/fanout 已完成；PREVIEW 等 decode finally；
+                // 若整个 attempt 已失败/取消，这个成功返回的订阅也必须 ack（不挂 permit）。
+                if (subscription.purpose == DownloadPurpose.CARD || !attempt.succeededProcessed) {
+                    subscription.completeAckGate()
+                }
+                subscription.tryAckProcessed()
+                return
+            }
             if (inFlight[fileId] !== attempt) return
             val fileLength = cache.length(fileId)
-            if (!AttachmentLogic.isValidDownloadedSize(reportedBytes, fileLength, expectedSize)) {
+            if (!AttachmentLogic.isValidDownloadedSize(reportedBytes, fileLength, attachment.size)) {
                 cache.delete(fileId)
+                // 网络/句柄成功但宿主校验失败：已成功的订阅仍需 ack 以释放 permit（preview 也不再 decode）。
+                subscription.completeAckGate()
+                subscription.tryAckProcessed()
                 failWith(attempt, attachment, AttachmentErrors.sizeMismatch())
                 return
             }
             // 每次新写入成功后执行 64MiB/256 文件 LRU；刚写好的当前文件受保护。
             cache.evictToBudget(preserveFileId = fileId)
-            finishTransferSuccess(attempt, attachment, fromCache = false)
+            completeAttemptSuccess(attempt, attachment, fromCache = false)
         } catch (e: CoreException) {
-            handleFailure(attempt, attachment, e.failure)
+            subscription.done = true
+            onSubscriptionFailure(attempt, attachment, subscription, e.failure)
         } catch (e: CancellationException) {
-            // 协程被取消（离页/宿主 scope）：确保 bridge 后台任务也收到取消，再原样传播。
-            attempt.handle?.cancel()
+            subscription.done = true
+            subscription.handle?.cancel()
+            if (!attempt.outcome.isCompleted) completeCancelled(attempt)
             throw e
+        } finally {
+            subscription.done = true
+            // 没有其它活跃订阅时补一个静默 Cancelled：如 auto Backpressure skip、关闭唯一预览等。
+            if (!attempt.outcome.isCompleted && !attempt.hasActiveSubscriptions()) {
+                completeCancelled(attempt)
+            }
         }
     }
 
-    private fun startProgressPollingIfNeeded(attempt: DownloadAttempt, handle: AttachmentDownload) {
-        if (attempt.pollJob != null) return
-        attempt.pollJob = startProgressPolling(attempt, attempt.fileId, handle)
-    }
-
-    /**
-     * 进度轮询（FFI 进度是快照读取，无回调）：按 [progressPollIntervalMs] 读 bridge 快照，
-     * 仅当该 fileId 仍是当前 DOWNLOADING 尝试且快照变化时才替换它自己的 [AttachmentState.downloadProgress]，
-     * 不写其它 fileId（卡片按 fileId 派生状态，不会整屏重组）。完成/取消时在 finally 取消轮询。
-     */
-    private fun startProgressPolling(
+    /** 单订阅失败：auto Backpressure 仅静默 skip；显式 QueueFull 走可重试文案；其它共享失败。 */
+    private fun onSubscriptionFailure(
         attempt: DownloadAttempt,
-        fileId: String,
-        handle: AttachmentDownload,
-    ): Job = scope.launch {
-        while (isActive) {
-            updateDownloadProgress(attempt, fileId, handle.progress())
-            delay(progressPollIntervalMs)
-        }
-    }
-
-    private fun updateDownloadProgress(
-        attempt: DownloadAttempt,
-        fileId: String,
-        progress: AttachmentDownloadProgress,
+        attachment: AttachmentInfo,
+        subscription: DownloadSubscription,
+        failure: CoreFailure,
     ) {
+        if (attempt.outcome.isCompleted) return
+        if (subscription.cancelRequested) return
+        if (subscription.origin == AttachmentDownloadOrigin.AUTO_PREFETCH && failure is CoreFailure.Backpressure) {
+            // 自动加载 best-effort：不 Failed/不 notice；finally 在无其它订阅时静默回 IDLE。
+            return
+        }
+        when (failure) {
+            is CoreFailure.AuthRequired, CoreFailure.Cancelled -> completeCancelled(attempt)
+            else -> failWith(attempt, attachment, failure.toAttachmentUiError())
+        }
+    }
+
+    private fun startProgressPollingIfNeeded(attempt: DownloadAttempt) {
+        if (attempt.pollJob != null || !attempt.cardSubscribed || attempt.finished) return
+        attempt.pollJob = scope.launch {
+            while (isActive) {
+                updateDownloadProgress(attempt, attempt.bestProgress())
+                delay(progressPollIntervalMs)
+            }
+        }
+    }
+
+    /** 多订阅共享 transfer 进度：取当前所有句柄快照中 received 最大的一个（无句柄时 0/null）。 */
+    private fun DownloadAttempt.bestProgress(): AttachmentDownloadProgress {
+        var best = AttachmentDownloadProgress(received = 0L, total = null)
+        for (sub in snapshot()) {
+            val handle = sub.handle ?: continue
+            try {
+                val snapshot = handle.progress()
+                if (snapshot.received > best.received ||
+                    (snapshot.received == best.received && best.total == null && snapshot.total != null)
+                ) {
+                    best = snapshot
+                }
+            } catch (_: RuntimeException) {
+                // 进度快照读取失败不打断状态机；保留此前最好的快照。
+            }
+        }
+        return best
+    }
+
+    private fun updateDownloadProgress(attempt: DownloadAttempt, progress: AttachmentDownloadProgress) {
+        val fileId = attempt.fileId
         if (inFlight[fileId] !== attempt) return
         _state.update { current ->
             val existing = current.files[fileId] ?: return@update current
@@ -752,11 +1012,25 @@ class AttachmentViewModel(
         }
     }
 
-    private fun finishTransferSuccess(attempt: DownloadAttempt, attachment: AttachmentInfo, fromCache: Boolean) {
+    private fun completeAttemptSuccess(attempt: DownloadAttempt, attachment: AttachmentInfo, fromCache: Boolean) {
+        if (attempt.outcome.isCompleted) return
         if (inFlight[attachment.fileId] !== attempt) return
         // 仅预览的传输不写 files 状态/进度，保留原有 UI 语义。
         if (attempt.cardSubscribed) finishReady(attempt, attachment, fromCache)
-        attempt.outcome.complete(TransferOutcome.Success)
+        attempt.succeededProcessed = true
+        // 成功共享结果已发布：同 transfer 的其它订阅各自等 FFI 完成（不再额外 cancel；permit 覆盖到结果发布）。
+        finishAttempt(attempt, TransferOutcome.Success, cancelRemaining = false)
+        // FFI16：CARD 成功订阅的宿主处理（cache 校验/LRU/READY/fanout）已完成，现在才 ack。
+        for (sub in attempt.snapshot()) {
+            when (sub.purpose) {
+                DownloadPurpose.CARD -> {
+                    sub.completeAckGate()
+                    sub.tryAckProcessed()
+                }
+                // task-74：提前关 reader/clear 可能已 completeAckGate；成功处理完成后补 tryAck（幂等）。
+                DownloadPurpose.PREVIEW -> if (sub.ackGate.isCompleted) sub.tryAckProcessed()
+            }
+        }
     }
 
     private fun finishReady(attempt: DownloadAttempt, attachment: AttachmentInfo, fromCache: Boolean) {
@@ -782,6 +1056,7 @@ class AttachmentViewModel(
     }
 
     private fun failWith(attempt: DownloadAttempt, attachment: AttachmentInfo, error: UiError) {
+        if (attempt.outcome.isCompleted) return
         if (inFlight[attachment.fileId] !== attempt) return
         pendingFileActions.remove(attachment.fileId)
         if (attempt.cardSubscribed) {
@@ -797,36 +1072,69 @@ class AttachmentViewModel(
                 )
             }
         }
-        attempt.outcome.complete(TransferOutcome.Failed(error))
+        finishAttempt(attempt, TransferOutcome.Failed(error))
     }
 
-    private fun handleFailure(attempt: DownloadAttempt, attachment: AttachmentInfo, failure: CoreFailure) {
-        if (inFlight[attachment.fileId] !== attempt) return
-        pendingFileActions.remove(attachment.fileId)
-        when (failure) {
-            is CoreFailure.AuthRequired, CoreFailure.Cancelled -> {
-                // 登录失效由根路由切回登录页；这里静默回到 IDLE，不弹「下载失败」盖过登录提示。
-                // Cancelled 同样静默（主动取消/离页/代次变化）。
-                if (attempt.cardSubscribed) {
-                    _state.update { current ->
-                        current.copy(
-                            files = current.files + (attachment.fileId to AttachmentState(attachment.fileId)),
-                        )
-                    }
-                }
-                attempt.outcome.complete(TransferOutcome.Cancelled)
+    /** 取消/静默回 IDLE（AuthRequired、Cancelled、auto skip）；不弹错误。 */
+    private fun completeCancelled(attempt: DownloadAttempt) {
+        if (attempt.outcome.isCompleted) return
+        pendingFileActions.remove(attempt.fileId)
+        if (attempt.cardSubscribed) {
+            _state.update { current ->
+                if (inFlight[attempt.fileId] !== attempt) current
+                else current.copy(
+                    files = current.files + (attempt.fileId to AttachmentState(attempt.fileId)),
+                )
             }
-            else -> failWith(attempt, attachment, failure.toAttachmentUiError())
+        }
+        finishAttempt(attempt, TransferOutcome.Cancelled)
+    }
+
+    /**
+     * 完成一个 UI attempt：从 inFlight 移除（允许立即重试）并完成 outcome 只一次。
+     * [cancelRemaining] 仅用于失败/取消清理；成功时其它订阅等待同一 FFI transfer 自然完成（不误发取消）。
+     */
+    private fun finishAttempt(
+        attempt: DownloadAttempt,
+        outcome: TransferOutcome,
+        cancelRemaining: Boolean = true,
+    ) {
+        if (attempt.outcome.isCompleted) return
+        attempt.finished = true
+        inFlight.remove(attempt.fileId, attempt)
+        attempt.pollJob?.cancel()
+        attempt.pollJob = null
+        attempt.outcome.complete(outcome)
+        if (cancelRemaining) {
+            for (sub in attempt.snapshot()) {
+                if (!sub.done) {
+                    sub.cancelRequested = true
+                    sub.handle?.cancel()
+                }
+            }
         }
     }
 
     /** 立即取消一个共享尝试（取消文件卡/关闭唯一预览/清空会话）；所有等待者收到同一个 Cancelled。 */
     private fun cancelAttempt(attempt: DownloadAttempt) {
+        if (attempt.outcome.isCompleted) {
+            inFlight.remove(attempt.fileId, attempt)
+            return
+        }
         attempt.cancelRequested = true
+        attempt.finished = true
         inFlight.remove(attempt.fileId, attempt)
         attempt.pollJob?.cancel()
         attempt.pollJob = null
-        attempt.handle?.cancel()
+        for (sub in attempt.snapshot()) {
+            if (!sub.done) {
+                sub.cancelRequested = true
+                sub.handle?.cancel()
+            }
+            // task-74：取消/清空路径同样关闭 ack gate 并尝试 ack 已成功但尚未 ack 的订阅。
+            sub.completeAckGate()
+            sub.tryAckProcessed()
+        }
         attempt.outcome.complete(TransferOutcome.Cancelled)
     }
 
@@ -836,8 +1144,10 @@ class AttachmentViewModel(
      * `inFlight` 身份/reader 身份丢弃，不能再弹动作弹窗或把旧 fileId 状态写回。
      */
     fun onConversationCleared() {
-        previewLoad?.cancelRequested = true
+        // task-74：先走 releasePreviewLoad（completeAckGate + tryAckProcessed），避免已成功 preview 漏 ack。
+        val load = previewLoad
         previewLoad = null
+        if (load != null) releasePreviewLoad(load)
         pendingFileActions.clear()
         saveJob?.cancel()
         saveJob = null
@@ -849,10 +1159,20 @@ class AttachmentViewModel(
         val attempts = inFlight.values.toList()
         inFlight.clear()
         for (attempt in attempts) {
+            if (attempt.outcome.isCompleted) continue
             attempt.cancelRequested = true
+            attempt.finished = true
             attempt.pollJob?.cancel()
             attempt.pollJob = null
-            attempt.handle?.cancel()
+            for (sub in attempt.snapshot()) {
+                if (!sub.done) {
+                    sub.cancelRequested = true
+                    sub.handle?.cancel()
+                }
+                // task-74：清空/离页取消路径也 completeAckGate + tryAckProcessed（已成功未 ack 的订阅）。
+                sub.completeAckGate()
+                sub.tryAckProcessed()
+            }
             attempt.outcome.complete(TransferOutcome.Cancelled)
         }
     }
@@ -862,8 +1182,10 @@ class AttachmentViewModel(
      * 下载状态静默回 IDLE，reader 清空。
      */
     override fun onCleared() {
-        previewLoad?.cancelRequested = true
+        // task-74：先走 releasePreviewLoad（completeAckGate + tryAckProcessed），避免已成功 preview 漏 ack。
+        val load = previewLoad
         previewLoad = null
+        if (load != null) releasePreviewLoad(load)
         pendingFileActions.clear()
         saveJob?.cancel()
         saveJob = null
@@ -895,7 +1217,17 @@ class AttachmentViewModel(
         _state.update { state ->
             state.copy(files = state.files + (fileId to AttachmentState(fileId)))
         }
-        ensureLocal(attachment, openActionsWhenReady = false, retryFailed = false)
+        ensureLocal(
+            attachment,
+            openActionsWhenReady = false,
+            retryFailed = false,
+            downloadClass = if (AttachmentLogic.isImageAttachment(attachment)) {
+                AttachmentDownloadClass.INTERACTIVE
+            } else {
+                AttachmentDownloadClass.CHAT_ATTACH
+            },
+            origin = AttachmentDownloadOrigin.EXPLICIT,
+        )
         return null
     }
 }

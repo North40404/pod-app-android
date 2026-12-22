@@ -42,6 +42,16 @@ sealed interface CoreEvent {
     /** 单个会话的增量更新（最后消息/未读/已读/草稿变化）。 */
     data class ConversationChanged(val conversation: ConversationSummary) : CoreEvent
 
+    /**
+     * 会话本地偏好变化（FFI19）：仅 core pin/mute setter 成功（含幂等）后发出。
+     * 顺序固定：本事件 → ConversationsChanged（全快照）。不做 Reset、不清 H2 dedupe/throttle。
+     */
+    data class ConversationPreferenceChanged(
+        val conversationId: String,
+        val pinnedAt: Long?,
+        val muted: Boolean,
+    ) : CoreEvent
+
     /** 新消息（本地乐观落库或同步新增）。[replay] 为补发帧。 */
     data class MessageAppended(val message: Message, val replay: Boolean = false) : CoreEvent
 
@@ -107,6 +117,9 @@ sealed interface CoreEvent {
 
     /** 非致命错误（域标签 + 已脱敏诊断文本；UI 不直接展示 [debugMessage]）。 */
     data class Error(val scope: String, val debugMessage: String) : CoreEvent
+
+    /** 附件上传状态/进度更新（FFI interface 14；uploadId 在本进程内唯一，已映射为 bridge 模型）。 */
+    data class AttachmentUploadUpdated(val upload: AttachmentUploadView) : CoreEvent
 
     /** core 已停止（最终事件）。 */
     data object Shutdown : CoreEvent

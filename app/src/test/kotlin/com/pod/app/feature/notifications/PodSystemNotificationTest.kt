@@ -3,6 +3,7 @@ package com.pod.app.feature.notifications
 import com.pod.app.bridge.CoreEvent
 import com.pod.app.bridge.FakePodCoreClient
 import com.pod.app.bridge.FakePodCoreConfig
+import com.pod.app.bridge.NotificationGateInput
 import com.pod.app.bridge.PodCoreClient
 import com.pod.app.feature.podsystem.InMemoryPodSystemStorage
 import com.pod.app.feature.podsystem.PodSystemContract
@@ -24,7 +25,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 
 /**
- * Pod系统 设备请求通知（M4 §4.2，独立于消息 NotificationPolicy）集成单测：
+ * Pod系统 设备请求通知（M4 §4.2；FFI18 gate，独立于消息通知）集成单测：
  * created → 通知（标题「Pod系统」、固定正文、会话 id = pod_system）；前台正在看 Pod系统 /
  * 通知开关关 / 系统通知关 / 未认证 → 抑制；重复 created 去重；resolved 不刷屏；登出清去重；
  * 打开/阅读 Pod系统（store.markRead → unreadCount = 0）取消该会话通知。
@@ -40,6 +41,7 @@ class PodSystemNotificationTest {
     private var activeConversation: String? = null
     private var systemEnabled: Boolean = true
     private var job: Job? = null
+    private var autoClock: Long = 0L
 
     @BeforeTest
     fun setUp() {
@@ -63,15 +65,16 @@ class PodSystemNotificationTest {
     /** 启动 Fake core → Pod系统 store（与生产一样订阅 sessionState/events）→ 通知协调器。 */
     private fun startWired(client: PodCoreClient = core) {
         store = PodSystemStore(core = core, storage = InMemoryPodSystemStorage(), scope = scope)
+        installNotificationGate(core)
         val coordinator = NotificationCoordinator(
             core = client,
             prefs = prefs,
             notifier = notifier,
-            copy = TestNotificationCopy,
             isAppVisible = { appVisible },
             activeConversationId = { activeConversation },
             isSystemNotificationEnabled = { systemEnabled },
             podSystem = store,
+            nowMs = { autoClock += 1_000L; autoClock },
         )
         job = scope.launch { coordinator.run() }
     }
@@ -93,9 +96,12 @@ class PodSystemNotificationTest {
         assertEquals("pod_system", sent.conversationId)
         assertEquals("Pod系统", sent.content.title)
         assertEquals("有新设备请求待批准，请核对指纹", sent.content.body)
-        assertEquals(TestNotificationCopy.podSystemDeviceRequestBody(), sent.content.body)
         assertEquals(1_700_000_000_000L, sent.content.whenMs)
         assertEquals(store.unreadCount, sent.content.unreadCount, "未读数取自 Pod系统 store")
+        val dispatch = core.notificationDispatchCalls.last().input as NotificationGateInput.DeviceRequest
+        assertEquals("created", dispatch.event)
+        assertEquals("dr-new", dispatch.requestId)
+        assertEquals(1_700_000_000_000L, dispatch.serverTimeMs, "serverTime 原样传 gate（不是 nowMs）")
         assertTrue(sent.content.unreadCount >= 1)
         // 通知的 conversationId == system 会话 id：既有 PendingIntent extra 会把 pod_system 交给 MainShell 打开。
         assertEquals("dr-new", event.requestId)
@@ -135,6 +141,12 @@ class PodSystemNotificationTest {
 
         core.simulateDeviceRequest(event = "resolved", requestId = "dr-new", state = "approved")
         assertEquals(1, notifier.sent.size, "resolved 不产生新通知（不刷屏）")
+        assertTrue(
+            core.notificationDispatchCalls.any {
+                (it.input as? NotificationGateInput.DeviceRequest)?.event == "resolved"
+            },
+            "resolved 也交 gate 判定（host 不本地预过滤）",
+        )
 
         // 未见过 created 的 resolved 同样不通知。
         core.simulateDeviceRequest(event = "resolved", requestId = "dr-never-seen", state = "rejected")
@@ -265,120 +277,5 @@ class PodSystemNotificationTest {
             PodSystemContract.CONVERSATION_ID in notifier.cancelled,
             "markRead 后应取消系统会话通知：${notifier.cancelled}",
         )
-    }
-}
-
-/** 纯逻辑：DeviceRequest 通知资格/前台抑制 + 去重器（不依赖协程/Fake）。 */
-class PodSystemNotificationPolicyTest {
-
-    private fun event(
-        requestId: String = "dr1",
-        event: String = "created",
-        state: String = "pending",
-    ): CoreEvent.DeviceRequest = CoreEvent.DeviceRequest(
-        event = event,
-        requestId = requestId,
-        state = state,
-        deviceId = "d3",
-        newDevicePubkey = "",
-        fingerprint = "",
-        roles = listOf("app"),
-        expiresAt = 0L,
-        serverTime = 0L,
-    )
-
-    @Test
-    fun `only created events with request id are eligible`() {
-        assertTrue(NotificationPolicy.isDeviceRequestCreated(event()))
-        assertTrue(NotificationPolicy.isDeviceRequestCreated(event(event = " CREATED ")))
-        assertFalse(NotificationPolicy.isDeviceRequestCreated(event(event = "resolved")))
-        assertFalse(NotificationPolicy.isDeviceRequestCreated(event(event = "unknown")))
-        assertFalse(NotificationPolicy.isDeviceRequestCreated(event(requestId = "  ")))
-    }
-
-    @Test
-    fun `device request notification is suppressed only for foreground system conversation or disabled switches`() {
-        // 默认后台：通知。
-        assertTrue(
-            NotificationPolicy.shouldNotifyDeviceRequest(
-                appVisible = false,
-                activeConversationId = null,
-                notificationsEnabled = true,
-                systemEnabled = true,
-            ),
-        )
-        // 可见但在其它会话/其它 Tab：通知。
-        assertTrue(
-            NotificationPolicy.shouldNotifyDeviceRequest(
-                appVisible = true,
-                activeConversationId = "c1",
-                notificationsEnabled = true,
-                systemEnabled = true,
-            ),
-        )
-        assertTrue(
-            NotificationPolicy.shouldNotifyDeviceRequest(
-                appVisible = true,
-                activeConversationId = null,
-                notificationsEnabled = true,
-                systemEnabled = true,
-            ),
-        )
-        // 可见且正在看 Pod系统：抑制（与消息通知的 isSuppressedByForeground 同口径）。
-        assertFalse(
-            NotificationPolicy.shouldNotifyDeviceRequest(
-                appVisible = true,
-                activeConversationId = PodSystemContract.CONVERSATION_ID,
-                notificationsEnabled = true,
-                systemEnabled = true,
-            ),
-        )
-        // 后台即使还挂着 system id：不抑制。
-        assertTrue(
-            NotificationPolicy.shouldNotifyDeviceRequest(
-                appVisible = false,
-                activeConversationId = PodSystemContract.CONVERSATION_ID,
-                notificationsEnabled = true,
-                systemEnabled = true,
-            ),
-        )
-        // 开关关闭 / 系统不可用：抑制。
-        assertFalse(
-            NotificationPolicy.shouldNotifyDeviceRequest(
-                appVisible = false,
-                activeConversationId = null,
-                notificationsEnabled = false,
-                systemEnabled = true,
-            ),
-        )
-        assertFalse(
-            NotificationPolicy.shouldNotifyDeviceRequest(
-                appVisible = false,
-                activeConversationId = null,
-                notificationsEnabled = true,
-                systemEnabled = false,
-            ),
-        )
-    }
-
-    @Test
-    fun `device request dedupe is per request id bounded and cleared on reset`() {
-        val dedupe = NotificationDedupe(maxSeen = 2)
-        assertTrue(dedupe.shouldNotifyDeviceRequest("dr1"))
-        dedupe.recordDeviceRequest("dr1")
-        assertFalse(dedupe.shouldNotifyDeviceRequest("dr1"))
-        assertTrue(dedupe.shouldNotifyDeviceRequest("dr2"))
-        dedupe.recordDeviceRequest("dr2")
-        dedupe.recordDeviceRequest("dr3")
-        assertEquals(2, dedupe.seenDeviceRequestCount(), "设备请求去重有界（maxSeen）")
-        assertTrue(dedupe.shouldNotifyDeviceRequest("dr1"), "最旧的 key 被淘汰")
-        assertFalse(dedupe.shouldNotifyDeviceRequest("dr3"))
-
-        dedupe.clear()
-        assertEquals(0, dedupe.seenDeviceRequestCount())
-        assertTrue(dedupe.shouldNotifyDeviceRequest("dr1"), "clear（登出/重新登录）后可再次通知")
-        assertTrue(dedupe.shouldNotifyDeviceRequest("dr3"))
-        // 消息去重不受设备请求去重影响。
-        assertTrue(dedupe.shouldNotify("c1", testMessage(messageId = "m1", seq = 1L)))
     }
 }

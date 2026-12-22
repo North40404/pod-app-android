@@ -1,5 +1,10 @@
 package com.pod.app.feature.contacts
 
+import android.graphics.Bitmap
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,57 +36,96 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.pod.app.ui.accessibility.podAccessibilityRoot
 import com.pod.app.ui.accessibility.SemanticIds
 import com.pod.app.R
+import com.pod.app.bridge.AccountInfo
 import com.pod.app.bridge.AgentAttachState
 import com.pod.app.bridge.AgentSummary
 import com.pod.app.bridge.PodCoreClient
+import com.pod.app.feature.profile.AvatarCropDialog
+import com.pod.app.feature.profile.AvatarImageCodec
+import com.pod.app.ui.components.AvatarImage
 import com.pod.app.ui.text.UiMessage
 import com.pod.app.ui.text.asString
+import com.pod.app.ui.text.uiText
 import com.pod.app.ui.theme.PodSizes
 import com.pod.app.ui.theme.PodSpacing
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 联系人页真实入口（由根导航注入进程级 core 与导航回调）。
  *
  * - ViewModel 通过 [ContactsViewModel.factory] 拿到 `AppContainer.podCore`，不监听生命周期以外的全局单例；
- * - [onOpenConversation] 的入参是 `ensureDmAgentConversation` 返回的 `conversationId`，
+ * - [onOpenConversation] 的入参是 `ensureDmAgentConversation` 返回的 `conversationId` 与
+ *   [ContactsEvent.OpenConversation.titleHint]（agent name 或群聊 title，task-104 首帧预填），
  *   导航层负责打开聊天页（本页面不持有 NavController）。
  */
 @Composable
 fun ContactsRoute(
     podCore: PodCoreClient,
-    onOpenConversation: (String) -> Unit,
+    onOpenConversation: (String, String?) -> Unit,
+    onOpenProfile: () -> Unit = {},
+    onOpenGroupInfo: (String) -> Unit = {},
+    refreshEpoch: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val viewModel: ContactsViewModel = viewModel(factory = ContactsViewModel.factory(podCore))
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val currentOnOpenConversation by rememberUpdatedState(onOpenConversation)
+    val currentOnOpenGroupInfo by rememberUpdatedState(onOpenGroupInfo)
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
             when (event) {
-                is ContactsEvent.OpenConversation -> currentOnOpenConversation(event.conversationId)
+                is ContactsEvent.OpenConversation -> currentOnOpenConversation(event.conversationId, event.titleHint)
+                is ContactsEvent.OpenGroupInfo -> currentOnOpenGroupInfo(event.conversationId)
             }
         }
+    }
+    // 每次切回联系人 Tab（或从群聊信息页返回）都后台目录：重读含隐藏群快照 + 服务端活跃 group。
+    // 静默刷新：不显示刷新动效/不禁用刷新键；手动点「刷新」才显示进度。
+    // refreshEpoch=0 是预热首帧，不清掉正在进行中的 init refresh。
+    LaunchedEffect(refreshEpoch) {
+        if (refreshEpoch > 0) viewModel.refreshSilently()
     }
     ContactsScreenContent(
         state = state,
         onRefresh = viewModel::refresh,
         onOpenAgent = viewModel::openConversation,
+        onOpenGroup = viewModel::openGroupConversation,
+        onOpenGroupInfo = viewModel::openGroupInfo,
+        onToggleAgentsExpanded = viewModel::toggleAgentsExpanded,
+        onToggleGroupsExpanded = viewModel::toggleGroupsExpanded,
         onCreateAgent = viewModel::openCreateDialog,
         onEditAgent = viewModel::openEditDialog,
         onEditorNameChange = viewModel::updateEditorName,
+        onEditorAvatarChange = viewModel::updateEditorAvatar,
         onEditorDismiss = viewModel::dismissEditor,
         onEditorSave = viewModel::saveEditor,
         onRequestDelete = viewModel::requestDelete,
@@ -89,6 +133,7 @@ fun ContactsRoute(
         onDeleteConfirm = viewModel::confirmDelete,
         onDismissNotice = viewModel::dismissNotice,
         onDismissBanner = viewModel::dismissBanner,
+        onOpenProfile = onOpenProfile,
         modifier = modifier,
     )
 }
@@ -98,9 +143,14 @@ private fun ContactsScreenContent(
     state: ContactsUiState,
     onRefresh: () -> Unit,
     onOpenAgent: (String) -> Unit,
+    onOpenGroup: (String) -> Unit,
+    onOpenGroupInfo: (String) -> Unit,
+    onToggleAgentsExpanded: () -> Unit,
+    onToggleGroupsExpanded: () -> Unit,
     onCreateAgent: () -> Unit,
     onEditAgent: (AgentSummary) -> Unit,
     onEditorNameChange: (String) -> Unit,
+    onEditorAvatarChange: (String?) -> Unit,
     onEditorDismiss: () -> Unit,
     onEditorSave: () -> Unit,
     onRequestDelete: (AgentSummary) -> Unit,
@@ -108,6 +158,7 @@ private fun ContactsScreenContent(
     onDeleteConfirm: () -> Unit,
     onDismissNotice: () -> Unit,
     onDismissBanner: () -> Unit,
+    onOpenProfile: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -124,19 +175,20 @@ private fun ContactsScreenContent(
                     bottom = PodSpacing.x4,
                 ),
         ) {
-            Text(
-                text = stringResource(R.string.contacts_title),
-                style = MaterialTheme.typography.headlineSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.contacts_title),
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
             if (state.refreshing) {
-                Spacer(modifier = Modifier.width(PodSpacing.x12))
+                Spacer(modifier = Modifier.width(PodSpacing.x8))
                 CircularProgressIndicator(
                     modifier = Modifier.size(PodSizes.iconMedium),
                     strokeWidth = PodSpacing.x2,
                 )
             }
-            Spacer(modifier = Modifier.weight(1f))
             TextButton(
                 onClick = onRefresh,
                 enabled = !state.refreshing,
@@ -160,6 +212,10 @@ private fun ContactsScreenContent(
             NoticeBanner(message = message, onDismiss = onDismissNotice)
         }
 
+        state.currentAccount?.let { account ->
+            MeContactRow(account = account, onOpenProfile = onOpenProfile)
+        }
+
         when (val load = state.load) {
             ContactsLoadState.Loading -> CenteredLoading(
                 text = stringResource(R.string.contacts_loading),
@@ -169,28 +225,21 @@ private fun ContactsScreenContent(
                 retryable = load.retryable,
                 onRetry = onRefresh,
             )
-            is ContactsLoadState.Content -> {
-                if (load.agents.isEmpty()) {
-                    EmptyAgents(onCreateAgent = onCreateAgent, onRefresh = onRefresh)
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(
-                            top = PodSpacing.x4,
-                            bottom = PodSpacing.x24,
-                        ),
-                    ) {
-                        items(load.agents, key = { it.agentId }) { agent ->
-                            AgentRow(
-                                agent = agent,
-                                opening = state.openingAgentId == agent.agentId,
-                                onOpen = { onOpenAgent(agent.agentId) },
-                                onEdit = { onEditAgent(agent) },
-                            )
-                        }
-                    }
-                }
-            }
+            is ContactsLoadState.Content -> ContactsDirectoryList(
+                load = load,
+                agentsExpanded = state.agentsExpanded,
+                groupsExpanded = state.groupsExpanded,
+                openingAgentId = state.openingAgentId,
+                openingGroupId = state.openingGroupId,
+                onToggleAgentsExpanded = onToggleAgentsExpanded,
+                onToggleGroupsExpanded = onToggleGroupsExpanded,
+                onOpenAgent = onOpenAgent,
+                onEditAgent = onEditAgent,
+                onCreateAgent = onCreateAgent,
+                onRefresh = onRefresh,
+                onOpenGroup = onOpenGroup,
+                onOpenGroupInfo = onOpenGroupInfo,
+            )
         }
     }
 
@@ -213,12 +262,277 @@ private fun ContactsScreenContent(
             AgentEditorDialog(
                 editor = editor,
                 onNameChange = onEditorNameChange,
+                onAvatarChange = onEditorAvatarChange,
                 onDismiss = onEditorDismiss,
                 onSave = onEditorSave,
                 onRequestDelete = editTarget?.let { target -> { onRequestDelete(target) } },
             )
         }
     }
+}
+
+@Composable
+private fun ContactsDirectoryList(
+    load: ContactsLoadState.Content,
+    agentsExpanded: Boolean,
+    groupsExpanded: Boolean,
+    openingAgentId: String?,
+    openingGroupId: String?,
+    onToggleAgentsExpanded: () -> Unit,
+    onToggleGroupsExpanded: () -> Unit,
+    onOpenAgent: (String) -> Unit,
+    onEditAgent: (AgentSummary) -> Unit,
+    onCreateAgent: () -> Unit,
+    onRefresh: () -> Unit,
+    onOpenGroup: (String) -> Unit,
+    onOpenGroupInfo: (String) -> Unit,
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            top = PodSpacing.x4,
+            bottom = PodSpacing.x24,
+        ),
+    ) {
+        item(key = "contacts:my-agents-header") {
+            ContactsSectionHeader(
+                title = stringResource(R.string.contacts_section_my_agents),
+                count = load.agents.size,
+                expanded = agentsExpanded,
+                testTag = SemanticIds.CONTACTS_MY_AGENTS_HEADER,
+                onClick = onToggleAgentsExpanded,
+            )
+        }
+        if (agentsExpanded) {
+            if (load.agents.isEmpty()) {
+                item(key = "contacts:my-agents-empty") {
+                    EmptyAgents(onCreateAgent = onCreateAgent, onRefresh = onRefresh)
+                }
+            } else {
+                items(load.agents, key = { agent -> "agent:${agent.agentId}" }) { agent ->
+                    AgentRow(
+                        agent = agent,
+                        opening = openingAgentId == agent.agentId,
+                        onOpen = { onOpenAgent(agent.agentId) },
+                        onEdit = { onEditAgent(agent) },
+                    )
+                }
+            }
+        }
+        item(key = "contacts:groups-header") {
+            ContactsSectionHeader(
+                title = stringResource(R.string.contacts_section_groups),
+                count = load.groups.size,
+                expanded = groupsExpanded,
+                testTag = SemanticIds.CONTACTS_GROUPS_HEADER,
+                onClick = onToggleGroupsExpanded,
+            )
+        }
+        if (groupsExpanded) {
+            if (load.groups.isEmpty()) {
+                item(key = "contacts:groups-empty") { EmptyGroups() }
+            } else {
+                items(load.groups, key = { group -> "group:${group.conversationId}" }) { group ->
+                    ContactGroupRow(
+                        group = group,
+                        opening = openingGroupId == group.conversationId,
+                        enabled = openingAgentId == null && openingGroupId == null,
+                        onOpen = { onOpenGroup(group.conversationId) },
+                        onOpenInfo = { onOpenGroupInfo(group.conversationId) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 可折叠一级分区标题行：整行可点；自绘三角避免字体缺字；TalkBack 报标题/数量/展开态。 */
+@Composable
+private fun ContactsSectionHeader(
+    title: String,
+    count: Int,
+    expanded: Boolean,
+    testTag: String,
+    onClick: () -> Unit,
+) {
+    val stateText = stringResource(
+        if (expanded) R.string.contacts_section_expanded else R.string.contacts_section_collapsed,
+    )
+    val accessible = stringResource(R.string.contacts_section_accessible, title, count, stateText)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(testTag)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics {
+                contentDescription = accessible
+                stateDescription = stateText
+            }
+            .heightIn(min = PodSizes.minTouchTarget)
+            .padding(horizontal = PodSpacing.x16, vertical = PodSpacing.x8),
+    ) {
+        ContactsSectionChevron(expanded = expanded)
+        Spacer(modifier = Modifier.width(PodSpacing.x8))
+        Text(
+            text = stringResource(R.string.contacts_section_title, title, count),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+    }
+}
+
+@Composable
+private fun ContactsSectionChevron(expanded: Boolean) {
+    val color = MaterialTheme.colorScheme.onSurfaceVariant
+    Canvas(modifier = Modifier.size(PodSizes.iconSmall)) {
+        val path = Path()
+        if (expanded) {
+            path.moveTo(size.width * 0.18f, size.height * 0.34f)
+            path.lineTo(size.width * 0.5f, size.height * 0.66f)
+            path.lineTo(size.width * 0.82f, size.height * 0.34f)
+        } else {
+            path.moveTo(size.width * 0.34f, size.height * 0.18f)
+            path.lineTo(size.width * 0.66f, size.height * 0.5f)
+            path.lineTo(size.width * 0.34f, size.height * 0.82f)
+        }
+        drawPath(
+            path = path,
+            color = color,
+            style = Stroke(
+                width = PodSpacing.x2.toPx(),
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+            ),
+        )
+    }
+}
+
+/** 群聊行：群名 + 成员 n/max + 已隐藏标 + 常驻「编辑」（直达群聊信息，不 unhide；与 AgentRow 文字操作一致）。 */
+@Composable
+private fun ContactGroupRow(
+    group: ContactsGroupRow,
+    opening: Boolean,
+    enabled: Boolean,
+    onOpen: () -> Unit,
+    onOpenInfo: () -> Unit,
+) {
+    val title = group.title.ifBlank { stringResource(R.string.contacts_group_fallback_title) }
+    val memberText = contactsGroupMembersText(group)
+    val hiddenLabel = stringResource(R.string.contacts_group_hidden)
+    val accessible = if (group.hidden) {
+        stringResource(R.string.contacts_group_accessible_hidden, title, memberText)
+    } else {
+        stringResource(R.string.contacts_group_accessible, title, memberText)
+    }
+    val action = ContactsGroupLogic.actionFor(group)
+    val actionText = stringResource(
+        if (action == ContactsGroupRowAction.EDIT) {
+            R.string.contacts_action_edit
+        } else {
+            R.string.contacts_group_action_view
+        },
+    )
+    val actionLabel = stringResource(
+        if (action == ContactsGroupRowAction.EDIT) {
+            R.string.contacts_group_edit_action
+        } else {
+            R.string.contacts_group_view_info_action
+        },
+        title,
+    )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(SemanticIds.contactGroupRow(group.conversationId))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onOpen)
+            .semantics { contentDescription = accessible }
+            .heightIn(min = PodSpacing.x64)
+            .padding(horizontal = PodSpacing.x16, vertical = PodSpacing.x10),
+    ) {
+        AvatarImage(
+            avatar = group.avatar,
+            fallbackName = title,
+            size = PodSizes.avatarMedium,
+        )
+        Spacer(modifier = Modifier.width(PodSpacing.x12))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (group.hidden) {
+                    Spacer(modifier = Modifier.width(PodSpacing.x8))
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.testTag(SemanticIds.contactGroupHiddenBadge(group.conversationId)),
+                    ) {
+                        Text(
+                            text = hiddenLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = PodSpacing.x6, vertical = PodSpacing.x2),
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(PodSpacing.x2))
+            Text(
+                text = memberText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag(SemanticIds.contactGroupMembers(group.conversationId)),
+            )
+        }
+        if (opening) {
+            CircularProgressIndicator(
+                modifier = Modifier.padding(horizontal = PodSpacing.x8).size(PodSizes.iconLarge),
+                strokeWidth = PodSpacing.x2,
+            )
+        }
+        TextButton(
+            onClick = onOpenInfo,
+            enabled = enabled,
+            modifier = Modifier
+                .heightIn(min = PodSizes.minTouchTarget)
+                .testTag(SemanticIds.contactGroupInfo(group.conversationId))
+                .semantics { contentDescription = actionLabel },
+        ) {
+            // owner 与 AgentRow 同款文字「编辑」；群友只显示「查看」；TalkBack 用带群名的
+            // contentDescription 区分多群（不只剩「编辑」）。
+            Text(actionText)
+        }
+    }
+}
+
+@Composable
+private fun contactsGroupMembersText(group: ContactsGroupRow): String {
+    val max = group.maxMembers
+    return if (max != null && max > 0L) {
+        stringResource(R.string.contacts_group_members, group.memberCount, max.toInt())
+    } else {
+        stringResource(R.string.contacts_group_members_unknown_limit, group.memberCount)
+    }
+}
+
+@Composable
+private fun EmptyGroups() {
+    Text(
+        text = stringResource(R.string.contacts_groups_empty),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(SemanticIds.CONTACTS_GROUPS_EMPTY)
+            .padding(horizontal = PodSpacing.x24, vertical = PodSpacing.x16),
+    )
 }
 
 @Composable
@@ -288,19 +602,39 @@ private fun AgentRow(
 
 @Composable
 private fun AgentAvatar(agent: AgentSummary) {
-    val label = agent.avatar?.takeIf { it.isNotBlank() } ?: agent.name.take(1)
-    Surface(
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.primaryContainer,
-        modifier = Modifier.size(PodSizes.avatarMedium),
+    AvatarImage(
+        avatar = agent.avatar,
+        fallbackName = agent.name,
+        size = PodSizes.avatarMedium,
+    )
+}
+
+/** 联系人置顶「我」行：与联系人行同款，无编辑齿轮，整行进用户资料页。 */
+@Composable
+private fun MeContactRow(account: AccountInfo, onOpenProfile: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(SemanticIds.CONTACTS_ME_ROW)
+            .clickable(onClick = onOpenProfile)
+            .heightIn(min = PodSpacing.x64)
+            .padding(horizontal = PodSpacing.x16, vertical = PodSpacing.x10),
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-        }
+        AvatarImage(
+            avatar = account.avatar,
+            fallbackName = account.nickname,
+            size = PodSizes.avatarMedium,
+        )
+        Spacer(modifier = Modifier.width(PodSpacing.x12))
+        Text(
+            text = stringResource(R.string.contacts_me_row, account.nickname),
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
@@ -464,11 +798,12 @@ private fun CenteredError(message: UiMessage, retryable: Boolean, onRetry: () ->
 
 @Composable
 private fun EmptyAgents(onCreateAgent: () -> Unit, onRefresh: () -> Unit) {
+    // 作为 LazyColumn 分区内的空态（不是整屏）：不能用 fillMaxSize，否则无限高度约束。
     Column(
         modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = PodSpacing.x24),
-        verticalArrangement = Arrangement.Center,
+            .fillMaxWidth()
+            .testTag(SemanticIds.CONTACTS_MY_AGENTS_EMPTY)
+            .padding(horizontal = PodSpacing.x24, vertical = PodSpacing.x16),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
@@ -503,10 +838,33 @@ private fun EmptyAgents(onCreateAgent: () -> Unit, onRefresh: () -> Unit) {
 private fun AgentEditorDialog(
     editor: AgentEditorState,
     onNameChange: (String) -> Unit,
+    onAvatarChange: (String?) -> Unit,
     onDismiss: () -> Unit,
     onSave: () -> Unit,
     onRequestDelete: (() -> Unit)? = null,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var cropBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var loadingAvatar by remember { mutableStateOf(false) }
+    var avatarError by remember { mutableStateOf<UiMessage?>(null) }
+    val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                loadingAvatar = true
+                val decoded = withContext(Dispatchers.IO) {
+                    AvatarImageCodec.decodePicked(context.contentResolver, uri)
+                }
+                loadingAvatar = false
+                if (decoded == null) {
+                    avatarError = uiText(R.string.profile_error_avatar_read_failed)
+                } else {
+                    avatarError = null
+                    cropBitmap = decoded
+                }
+            }
+        }
+    }
     AlertDialog(
             modifier = Modifier.podAccessibilityRoot(),
         onDismissRequest = onDismiss,
@@ -523,6 +881,57 @@ private fun AgentEditorDialog(
         },
         text = {
             Column {
+                if (!editor.isCreate) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        AvatarImage(
+                            avatar = editor.avatar,
+                            fallbackName = editor.name,
+                            size = 72.dp,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(PodSpacing.x8)) {
+                            TextButton(
+                                onClick = {
+                                    avatarError = null
+                                    avatarPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                    )
+                                },
+                                enabled = !editor.saving && !loadingAvatar,
+                                modifier = Modifier.heightIn(min = PodSizes.minTouchTarget)
+                                    .testTag(SemanticIds.CONTACTS_EDITOR_AVATAR_CHANGE),
+                            ) {
+                                Text(
+                                    stringResource(
+                                        if (loadingAvatar) R.string.profile_avatar_processing
+                                        else R.string.contacts_editor_avatar_change,
+                                    ),
+                                )
+                            }
+                            if (editor.avatar != null) {
+                                TextButton(
+                                    onClick = {
+                                        avatarError = null
+                                        onAvatarChange(null)
+                                    },
+                                    enabled = !editor.saving,
+                                    modifier = Modifier.heightIn(min = PodSizes.minTouchTarget)
+                                        .testTag(SemanticIds.CONTACTS_EDITOR_AVATAR_CLEAR),
+                                ) { Text(stringResource(R.string.contacts_editor_avatar_clear)) }
+                            }
+                        }
+                        avatarError?.let { errorText ->
+                            Text(
+                                text = errorText.asString(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(PodSpacing.x12))
+                }
                 OutlinedTextField(
                     value = editor.name,
                     onValueChange = onNameChange,
@@ -610,6 +1019,21 @@ private fun AgentEditorDialog(
             }
         },
     )
+    cropBitmap?.let { bitmap ->
+        AvatarCropDialog(
+            bitmap = bitmap,
+            onDismiss = { cropBitmap = null },
+            onCropped = { dataUrl ->
+                avatarError = null
+                onAvatarChange(dataUrl)
+                cropBitmap = null
+            },
+            onEncodeFailed = {
+                cropBitmap = null
+                avatarError = uiText(R.string.profile_error_avatar_encode_failed)
+            },
+        )
+    }
 }
 
 /**

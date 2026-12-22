@@ -1,14 +1,23 @@
 package com.pod.app.feature.notifications
 
-import com.pod.app.bridge.ConversationSummary
 import com.pod.app.bridge.BridgeLog
+import com.pod.app.bridge.ConversationSummary
 import com.pod.app.bridge.CoreEvent
 import com.pod.app.bridge.CoreException
+import com.pod.app.bridge.EmptyNotificationGateConversation
+import com.pod.app.bridge.NotificationGateAction
+import com.pod.app.bridge.NotificationGateContent
+import com.pod.app.bridge.NotificationGateConversation
+import com.pod.app.bridge.NotificationGateHost
+import com.pod.app.bridge.NotificationGateInput
 import com.pod.app.bridge.PodCoreClient
 import com.pod.app.bridge.SessionState
+import com.pod.app.bridge.toNotificationGateConversation
 import com.pod.app.feature.podsystem.PodSystemContract
 import com.pod.app.feature.podsystem.PodSystemStore
 import com.pod.app.platform.AppPrefs
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -16,63 +25,68 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
- * 根级本地通知协调器（1.0：不接 FCM、无前台服务、仅进程存活时可靠）。
+ * 根级本地通知协调器（H2 / FFI18；1.0 仍仅进程存活时由 CoreEvent 触发，不接 FCM/无前台服务）。
  *
- * 生命周期：由 `PodApp` 在根 composition 里 `LaunchedEffect` 持有（进程/界面存活期间持续收集，
- * 退后台仍可收到 SSE 事件）；离开 composition / 进程结束即停止。**只订阅事件**，不改 core/bridge。
+ * **薄适配器**：通知资格/去重/节流/标题正文/设备请求规则全部在 core `NotificationGate`；
+ * host 只提供会话 meta / host flags / 单调 nowMs，并消费 `notificationDispatch` 返回的
+ * None/Show/Cancel。这里不保留本地资格、去重或文案实现。
  *
- * 数据流：
- * - `core.sessionState`：Authenticated → 清去重/缓存并 `conversations()` 预载标题；非认证 →
- *   `cancelAll()` + 清去重/标题缓存；
- * - `core.events`：
- *   - `MessageAppended`：按 [NotificationPolicy] 判定 + [NotificationDedupe] 去重 → 通知；
- *   - `ConversationChanged`：更新标题/未读/muted 缓存（不单独触发通知）；
- *   - `ReadUpdated(peer=false)`：`readSeq >= lastNotifiedSeq` → 取消该会话通知；
- *   - `DeviceRequest(event=created)`（M4 §4.2）：独立于消息 NotificationPolicy → 标题固定
- *     「Pod系统」、正文走 [NotificationCopy.podSystemDeviceRequestBody]，复用既有渠道/tag/深链
- *     extra（`conversationId = pod_system`），点击打开 Pod系统 会话；`resolved` 不通知；重复
- *     created 由 [NotificationDedupe] 去重；应用可见且正在看 `pod_system` / 开关关闭 / 系统
- *     权限关闭 / 未认证 → 抑制；
- *   - `AuthRequired` / `Shutdown`：`cancelAll()` + 清状态；
- *   - 其余（`MessageUpdated` 等）忽略；
- * - `prefs.notificationsEnabled`：关闭 → `cancelAll()`（不再发新通知，直到重新开启）。
+ * **A1 顺序（硬约束）**：只订阅一条 `core.events` 流；`SessionStateChanged`（Authenticated/
+ * LoggedOut/PendingApproval）、`AuthRequired`、`Shutdown` 在同一个有序 event worker 内**同步**先
+ * dispatch Reset，再处理流中的后续 MessageAppended/DeviceRequest/ReadUpdated。绝不使用独立
+ * `sessionState` collector 重置 gate（StateFlow 与事件流无联合全序，会漏掉迟到旧 seq 或跨账号泄漏）。
  *
- * 判定参数均为注入的 lambda/端口，JVM 单测可直接驱动，不依赖 Android。
+ * **无门 collector**：core.events collector 只把事件放入无界 FIFO queue（trySend），绝不在该
+ * collector 内调 notificationDispatch/withFfi 或 preload。真正 dispatch/preload 在独立 event worker：
+ * pump 持 ffiGate 发 >128 条单批事件时 collector 可立即排空 SharedFlow，不会与 withFfi 互等；
+ * worker 等 gate 释放后仍按原队列顺序逐条 dispatch，Reset→消息顺序不变。
  *
- * @param isAppVisible 应用是否可见（生产 = `AppVisibility.isVisible()`；后台为 false）；
- * @param activeConversationId 当前打开的会话 id（应用可见时用于抑制当前会话通知；其它 Tab 通知）；
- * @param isSystemNotificationEnabled 系统层是否允许通知（权限/总开关/渠道）；
- * @param podSystem Pod系统 本地 store（可选）：用于通知未读数，并在 `unreadCount` 归零（打开/
- *   阅读 Pod系统）时取消 `pod_system` 通知；不传时仅做 created 通知/抑制/去重。
- * @param dedupe 去重器（可注入便于单测；默认新建）。
+ * host 仍保留：会话 meta 缓存（title/unread/muted/is_group）、authenticated flag、prefs/系统权限/
+ * AppVisibility/activeConversationId、PodSystemStore（unread 展示与归零 cancel）。
+ *
+ * @param isAppVisible 应用是否可见（生产 = AppVisibility.isVisible()）
+ * @param activeConversationId 当前打开的会话 id（可见且相等时 gate 抑制）；空白按 null 传
+ * @param isSystemNotificationEnabled 系统层是否允许通知（权限/总开关/渠道）
+ * @param podSystem Pod系统 store：Show 时用其 unread 覆盖 gate 的 0；unreadCount 归零取消 pod_system 通知
+ * @param nowMs host 单调毫秒（生产 SystemClock.elapsedRealtime；JVM 单测注入）；不按消息 at_ms 判断
  */
 class NotificationCoordinator(
     private val core: PodCoreClient,
     private val prefs: AppPrefs,
     private val notifier: MessageNotifier,
-    private val copy: NotificationCopy,
     private val isAppVisible: () -> Boolean,
     private val activeConversationId: () -> String?,
     private val isSystemNotificationEnabled: () -> Boolean,
     private val podSystem: PodSystemStore? = null,
-    private val dedupe: NotificationDedupe = NotificationDedupe(),
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
-    private val conversations = LinkedHashMap<String, NotificationPolicy.ConversationMeta>()
+    private val conversations = LinkedHashMap<String, NotificationGateConversation>()
     private var authenticated = false
 
-    /** 运行直到协程被取消（`PodApp` 的 `LaunchedEffect` 持有）。 */
+    /** 运行直到协程被取消（`PodApp` 的 LaunchedEffect 持有）。 */
     suspend fun run() {
         coroutineScope {
-            launch { core.sessionState.collect(::onSessionState) }
-            launch { core.events.collect(::onEvent) }
+            val eventQueue = Channel<CoreEvent>(Channel.UNLIMITED)
+            // 1) 先订阅：events collector 只 trySend 到无界 FIFO，不做任何 ffiGate/withFfi 调用。
+            //    先订阅再 bootstrap → replay=0 的窗口内事件也进 queue，不丢失。
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    core.events.collect { event -> eventQueue.trySend(event) }
+                } finally {
+                    eventQueue.close()
+                }
+            }
+            // 2) A1：唯一有序 consumer；bootstrap 与所有事件都在此串行（Reset 在后续消息前）。
+            launch { eventWorker(eventQueue) }
             launch {
                 prefs.notificationsEnabled.collect { enabled ->
+                    // 关闭开关只 cancelAll；不 Reset（重开只对新事件通知，旧去重保留）。
                     if (!enabled) notifier.cancelAll()
                 }
             }
             launch {
                 val store = podSystem ?: return@launch
-                // 打开 Pod系统 / 停留阅读 → unreadCount 归零 → 取消该会话通知（按 system 固定 tag/id）。
+                // 打开 Pod系统/停留阅读 → unreadCount 归零 → 取消该会话通知（host 逻辑，不属 gate）。
                 store.state.map { it.unreadCount }.distinctUntilChanged().collect { unread ->
                     if (unread == 0) notifier.cancel(PodSystemContract.CONVERSATION_ID)
                 }
@@ -80,68 +94,96 @@ class NotificationCoordinator(
         }
     }
 
-    private suspend fun onSessionState(state: SessionState) {
-        when (state) {
+    /**
+     * coordinator 可能在已登录时重建（旋转/组合重建）：从 StateFlow 只读一次初始快照用于 bootstrap。
+     * 必须在 collector 已订阅之后调用（queue 已接力），因此 bootstrap 期间到达的事件不会丢。
+     * 该快照不用于后续事件间排序；后续 auth 变化只在 core.events 的 SessionStateChanged 上处理。
+     */
+    private suspend fun bootstrapFromSnapshot() {
+        when (val initial = core.sessionState.value) {
             is SessionState.Authenticated -> {
                 authenticated = true
                 conversations.clear()
-                dedupe.clear()
+                dispatch(NotificationGateInput.Reset)
                 preloadConversationMeta()
             }
-
             is SessionState.LoggedOut, is SessionState.PendingApproval -> {
                 authenticated = false
-                notifier.cancelAll()
-                dedupe.clear()
                 conversations.clear()
+                notifier.cancelAll()
             }
         }
     }
 
-    /**
-     * 预载会话标题/未读/muted；失败不致命（标题回落到发送者/兜底，后续 `ConversationChanged` 补齐）。
-     * 这是后台预热，不向用户展示错误，也不阻塞通知流程。
-     */
+    /** 单 worker 串行：bootstrap 后按 FIFO 消费所有已订阅事件（绝不与 events collector 抢 gate）。 */
+    private suspend fun eventWorker(eventQueue: Channel<CoreEvent>) {
+        bootstrapFromSnapshot()
+        for (event in eventQueue) {
+            onEvent(event)
+        }
+    }
+
+    /** 预载会话标题/未读/muted/isGroup；失败不致命（后续 ConversationChanged 补齐）。 */
     private suspend fun preloadConversationMeta() {
         try {
             for (summary in core.conversations()) {
-                conversations[summary.conversationId] = summary.toMeta()
+                conversations[summary.conversationId] = summary.toNotificationGateConversation()
             }
         } catch (failure: CoreException) {
-            // 预载失败：保留空缓存，走兜底标题；不弹错误、不重试（后续事件会更新）。
-            // failure 只含机读 code/诊断字段，不展示、不记录正文。
             BridgeLog.warn("notifications", "preload conversations failed: ${failure.failure.code}")
         }
     }
 
-    private fun onEvent(event: CoreEvent) {
+    /** 单一有序 event collector 的全部入口；不许在此之外用 sessionState 去 Reset gate。 */
+    private suspend fun onEvent(event: CoreEvent) {
         when (event) {
+            is CoreEvent.SessionStateChanged -> onSessionStateChanged(event.state)
             is CoreEvent.ConversationChanged -> {
-                conversations[event.conversation.conversationId] = event.conversation.toMeta()
+                conversations[event.conversation.conversationId] =
+                    event.conversation.toNotificationGateConversation()
             }
-
+            // FFI19：同一 A1 worker 内应用偏好增量（不 Reset/不清 dedupe/throttle）；muted=true 取消当前通知。
+            is CoreEvent.ConversationPreferenceChanged -> onConversationPreferenceChanged(event)
+            is CoreEvent.MessageAppended -> {
+                val conversation = conversations[event.message.conversationId]
+                    ?: EmptyNotificationGateConversation
+                val action = dispatch(
+                    NotificationGateInput.MessageAppended(
+                        message = event.message,
+                        replay = event.replay,
+                        conversation = conversation,
+                    ),
+                )
+                handleAction(action)
+            }
             is CoreEvent.ReadUpdated -> {
-                if (!event.peer) {
-                    // 本机已读：只有读到的位置覆盖了最近通知的消息才取消（避免清掉更新的未读）。
-                    if (event.readSeq >= dedupe.lastNotifiedSeq(event.conversationId)) {
-                        notifier.cancel(event.conversationId)
-                    }
-                }
+                val action = dispatch(
+                    NotificationGateInput.ReadUpdated(
+                        conversationId = event.conversationId,
+                        readSeq = event.readSeq,
+                        peer = event.peer,
+                    ),
+                )
+                handleAction(action)
             }
-
-            is CoreEvent.MessageAppended -> onMessageAppended(event)
-
-            is CoreEvent.DeviceRequest -> onDeviceRequest(event)
-
+            is CoreEvent.DeviceRequest -> {
+                val action = dispatch(
+                    NotificationGateInput.DeviceRequest(
+                        event = event.event,
+                        requestId = event.requestId,
+                        serverTimeMs = event.serverTime,
+                    ),
+                )
+                handleAction(action)
+            }
             is CoreEvent.AuthRequired, CoreEvent.Shutdown -> resetAfterAuthEnd()
-
             // 明确不触发通知的事件：结算/更新、typing、连接阶段、结构刷新、动态、非致命错误等。
             is CoreEvent.MessageUpdated,
             is CoreEvent.TypingChanged,
             is CoreEvent.ConnectionChanged,
             is CoreEvent.ConversationsChanged,
+            is CoreEvent.AttachmentUploadUpdated,
             is CoreEvent.SessionStarted,
-            is CoreEvent.SessionStateChanged,
             is CoreEvent.MomentCreated,
             is CoreEvent.MomentUpdated,
             is CoreEvent.MomentDeleted,
@@ -150,79 +192,93 @@ class NotificationCoordinator(
         }
     }
 
-    private fun onMessageAppended(event: CoreEvent.MessageAppended) {
-        if (!authenticated) return
-        if (!NotificationPolicy.isEligible(event)) return
-        val message = event.message
-        val conversationId = message.conversationId
-        val meta = conversations[conversationId]
-        if (!NotificationPolicy.shouldNotify(
-                conversationId = conversationId,
-                meta = meta,
-                appVisible = isAppVisible(),
-                activeConversationId = activeConversationId(),
-                notificationsEnabled = prefs.notificationsEnabled.value,
-                systemEnabled = isSystemNotificationEnabled(),
+    /**
+     * 会话偏好事件（pin/mute setter 成功；在同一有序 worker 内）：
+     * - 更新 meta.muted（cache miss 写 placeholder：isGroup=false/title=""/unread=0）；pin 不影响 gate；
+     * - muted=true → 取消该会话当前已显示通知（Android 保留；不补发旧通知、不改 unread）；
+     * - 不 Reset、不清 last/seen/throttle；unmute 后新消息重新可 Show。
+     */
+    private fun onConversationPreferenceChanged(event: CoreEvent.ConversationPreferenceChanged) {
+        val existing = conversations[event.conversationId]
+        conversations[event.conversationId] = if (existing != null) {
+            existing.copy(muted = event.muted)
+        } else {
+            NotificationGateConversation(
+                isGroup = false,
+                title = "",
+                unreadCount = 0L,
+                muted = event.muted,
             )
-        ) {
-            return
         }
-        if (!dedupe.shouldNotify(conversationId, message)) return
-        val content = NotificationPolicy.buildContent(message, meta, copy)
-        notifier.notify(conversationId, content)
-        dedupe.record(conversationId, message)
+        if (event.muted) notifier.cancel(event.conversationId)
     }
 
-    /**
-     * 新设备请求通知（M4 §4.2；与消息通知独立，不走 [NotificationPolicy.isEligible]）：
-     *
-     * - 仅 `event=created`；`resolved` 不产生新通知（不刷屏）；
-     * - 去重：同一 `requestId` 的 created 只处理一次（即使本次因前台/开关被抑制也记录，
-     *   重复 created 不会在之后补发）；登出/AuthRequired/Shutdown 时 `dedupe.clear()` 复位；
-     * - 抑制：未认证 / 通知开关关 / 系统不可用 / 应用可见且当前正在看 `pod_system`；
-     * - 点击：`notifier.notify(pod_system, ...)` → 既有 tag=`pod_system`、extra
-     *   `EXTRA_OPEN_CONVERSATION_ID=pod_system` → `MainShell` 打开 Pod系统 详情页。
-     */
-    private fun onDeviceRequest(event: CoreEvent.DeviceRequest) {
-        if (!authenticated) return
-        if (!NotificationPolicy.isDeviceRequestCreated(event)) return
-        val requestId = event.requestId.trim()
-        if (requestId.isEmpty()) return
-        if (!dedupe.shouldNotifyDeviceRequest(requestId)) return
-        dedupe.recordDeviceRequest(requestId)
-        if (!NotificationPolicy.shouldNotifyDeviceRequest(
-                appVisible = isAppVisible(),
-                activeConversationId = activeConversationId(),
-                notificationsEnabled = prefs.notificationsEnabled.value,
-                systemEnabled = isSystemNotificationEnabled(),
-            )
-        ) {
-            return
+    private suspend fun onSessionStateChanged(state: SessionState) {
+        when (state) {
+            is SessionState.Authenticated -> {
+                // A1：Reset 先于同流后续 MessageAppended；重置后 fresh 预载 meta。
+                authenticated = true
+                conversations.clear()
+                dispatch(NotificationGateInput.Reset)
+                preloadConversationMeta()
+            }
+            is SessionState.LoggedOut, is SessionState.PendingApproval -> {
+                authenticated = false
+                conversations.clear()
+                dispatch(NotificationGateInput.Reset)
+                notifier.cancelAll()
+            }
         }
-        val unread = (podSystem?.unreadCount ?: 1).coerceAtLeast(1)
+    }
+
+    private suspend fun resetAfterAuthEnd() {
+        authenticated = false
+        conversations.clear()
+        dispatch(NotificationGateInput.Reset)
+        notifier.cancelAll()
+    }
+
+    private suspend fun dispatch(input: NotificationGateInput): NotificationGateAction {
+        val active = activeConversationId()?.takeIf { it.isNotBlank() }
+        val host = NotificationGateHost(
+            authenticated = authenticated,
+            notificationsEnabled = prefs.notificationsEnabled.value,
+            systemEnabled = isSystemNotificationEnabled(),
+            appVisible = isAppVisible(),
+            activeConversationId = active,
+        )
+        return try {
+            core.notificationDispatch(input, host, nowMs())
+        } catch (failure: CoreException) {
+            // FFI 失败不崩通知 collector；下发事件已消费，不能本地重算规则。
+            BridgeLog.warn("notifications", "notification dispatch failed: ${failure.failure.code}")
+            NotificationGateAction.None
+        }
+    }
+
+    private fun handleAction(action: NotificationGateAction) {
+        when (action) {
+            NotificationGateAction.None -> Unit
+            is NotificationGateAction.Cancel -> notifier.cancel(action.conversationId)
+            is NotificationGateAction.Show -> notifyContent(action.content)
+        }
+    }
+
+    private fun notifyContent(content: NotificationGateContent) {
+        val unread = if (content.conversationId == PodSystemContract.CONVERSATION_ID) {
+            // gate 对 DeviceRequest 返回 unread_count=0；展示仍用 PodSystemStore 的本机未读。
+            (podSystem?.unreadCount ?: 1).coerceAtLeast(1)
+        } else {
+            content.unreadCount.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        }
         notifier.notify(
-            PodSystemContract.CONVERSATION_ID,
+            content.conversationId,
             NotificationContent(
-                title = copy.podSystemTitle(),
-                body = copy.podSystemDeviceRequestBody(),
+                title = content.title,
+                body = content.body,
                 unreadCount = unread,
-                whenMs = event.serverTime.takeIf { it > 0L } ?: 0L,
+                whenMs = content.whenMs,
             ),
         )
     }
-
-    private fun resetAfterAuthEnd() {
-        authenticated = false
-        notifier.cancelAll()
-        dedupe.clear()
-        conversations.clear()
-    }
-
-    private fun ConversationSummary.toMeta(): NotificationPolicy.ConversationMeta =
-        NotificationPolicy.ConversationMeta(
-            conversationId = conversationId,
-            title = title,
-            unreadCount = unreadCount,
-            muted = muted,
-        )
 }

@@ -1,7 +1,5 @@
 package com.pod.app.feature.notifications
 
-import com.pod.app.bridge.SenderKind
-
 /** 通知/深链的稳定常量（通知构建、MainActivity 读取、PodApp/MainShell 传递共用）。 */
 object NotificationContract {
     /** 通知点击 Intent 的 extra：要打开的会话 id。 */
@@ -48,27 +46,6 @@ interface MessageNotifier {
 interface NotificationTester {
     /** 返回是否已投递（系统通知不可用时返回 false，不抛异常）。 */
     fun showTestNotification(): Boolean
-}
-
-/** 通知文案依赖（Android 侧读资源；JVM 单测用固定字符串 fake）。 */
-interface NotificationCopy {
-    /** 会话标题未知且发送者无名字时的兜底标题。 */
-    fun fallbackTitle(): String
-
-    /** 发送者无展示名时按类型兜底。 */
-    fun senderFallback(kind: SenderKind): String
-
-    /** 纯附件消息的正文摘要（`name` 可能为空；`count` 为附件数量）。 */
-    fun attachmentSummary(name: String, count: Int): String
-
-    /** 正文与附件都为空的兜底（正常消息不会出现）。 */
-    fun emptyBody(): String
-
-    /** Pod系统 会话/通知的固定标题（`Pod系统`，无空格；官方身份，不是「服务器」）。 */
-    fun podSystemTitle(): String
-
-    /** Pod系统 新设备请求待批准通知的正文（提示核对指纹）。 */
-    fun podSystemDeviceRequestBody(): String
 }
 
 /**

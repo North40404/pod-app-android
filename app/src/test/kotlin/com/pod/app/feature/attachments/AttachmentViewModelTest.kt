@@ -1,5 +1,7 @@
 package com.pod.app.feature.attachments
 
+import com.pod.app.bridge.AttachmentDownloadClass
+import com.pod.app.bridge.AttachmentDownloadOrigin
 import com.pod.app.bridge.CoreErrorCodes
 import com.pod.app.bridge.CoreFailure
 import com.pod.app.bridge.FakePodCoreClient
@@ -169,7 +171,7 @@ class AttachmentViewModelTest {
     }
 
     @Test
-    fun concurrentVisibleAndClickForSameFileDedupe() = runBlocking {
+    fun concurrentVisibleAndClickForSameFileRegistersExplicitSecondSubscriptionWithoutOriginUpgrade() = runBlocking {
         val gate = CompletableDeferred<Unit>()
         client.attachmentDownloadGate = gate
         val attachment = imageAttachment()
@@ -177,20 +179,39 @@ class AttachmentViewModelTest {
         viewModel.onAttachmentVisible(attachment)
         assertEquals(AttachmentTransfer.DOWNLOADING, viewModel.state.value.stateOf(attachment.fileId).transfer)
         assertEquals(1, client.attachmentDownloadCalls.size)
+        assertEquals(
+            AttachmentDownloadClass.INTERACTIVE,
+            client.attachmentDownloadStartCalls.single().downloadClass,
+        )
+        assertEquals(AttachmentDownloadOrigin.AUTO_PREFETCH, client.attachmentDownloadStartCalls.single().origin)
 
-        // 下载途中点击：打开查看器；同 fileId 只发一次下载。
+        // 下载途中点击：打开查看器；**仍向 core 登记同 key Interactive+Explicit 订阅**（B9：origin 固定
+        // 首次来源 AUTO_PREFETCH，不升级）；不能再因 VM inFlight 命中就跳过 class/origin；core join 同一 transfer。
         viewModel.onAttachmentClick(attachment)
         val during = viewModel.state.value
         assertEquals(AttachmentViewer(attachment), during.viewer)
         assertEquals(AttachmentTransfer.DOWNLOADING, during.stateOf(attachment.fileId).transfer)
-        assertEquals(1, client.attachmentDownloadCalls.size, "同 fileId 并发去重")
+        assertEquals(2, client.attachmentDownloadCalls.size, "第二次订阅仍登记给 core，不改由 VM 做单飞")
+        assertEquals(2, client.attachmentDownloadHandles.size)
+        assertEquals(
+            AttachmentDownloadOrigin.EXPLICIT,
+            client.attachmentDownloadStartCalls[1].origin,
+        )
+        assertEquals(
+            AttachmentDownloadClass.INTERACTIVE,
+            client.attachmentDownloadStartCalls[1].downloadClass,
+        )
+
+        // 再来一次点击命中已有 (class,origin) → 同 purpose 活跃=join，不重复登记。
+        viewModel.onAttachmentClick(attachment)
+        assertEquals(2, client.attachmentDownloadCalls.size, "同 key 同 class/origin 活跃订阅去重")
 
         gate.complete(Unit)
         val ready = awaitAttachmentState(viewModel) {
             it.stateOf(attachment.fileId).transfer == AttachmentTransfer.READY
         }
         assertEquals(AttachmentTransfer.READY, ready.stateOf(attachment.fileId).transfer)
-        assertEquals(1, client.attachmentDownloadCalls.size)
+        assertEquals(2, client.attachmentDownloadCalls.size)
     }
 
     @Test

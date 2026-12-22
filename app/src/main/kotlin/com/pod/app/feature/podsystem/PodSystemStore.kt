@@ -244,6 +244,8 @@ class PodSystemStore(
             }
             // 认证失效（401/设备被吊销）：core 会切 LoggedOut；这里也主动清内存，旧账号记录不残留。
             is CoreEvent.AuthRequired, CoreEvent.Shutdown -> clearSession()
+            // FFI19：PodSystem 永不置顶/不提供免打扰，偏好事件与本层无关（显式 no-op）。
+            is CoreEvent.ConversationPreferenceChanged -> Unit
             else -> Unit // 其余事件与 Pod系统 无关
         }
     }

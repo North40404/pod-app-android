@@ -2,18 +2,22 @@ package com.pod.app.feature.conversations
 
 import com.pod.app.bridge.AttachmentInfo
 import com.pod.app.bridge.ConnectionPhase
+import com.pod.app.bridge.CoreException
 import com.pod.app.bridge.CoreFailure
 import com.pod.app.bridge.FakePodCoreClient
 import com.pod.app.bridge.FakePodCoreConfig
 import com.pod.app.bridge.MemberKind
 import com.pod.app.bridge.MemberRef
+import com.pod.app.bridge.Message
 import com.pod.app.bridge.MessagePage
 import com.pod.app.bridge.MessageState
+import com.pod.app.bridge.OlderHistoryOutcome
 import com.pod.app.bridge.PodCoreClient
 import com.pod.app.bridge.TransportKind
 import com.pod.app.ui.text.resolveForTest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -263,6 +267,38 @@ class ChatViewModelTest {
     }
 
     @Test
+    fun replayMessageDoesNotMarkReadButNormalIncomingDoes() = runBlocking {
+        val scope = testScope()
+        val fake = startedClient()
+        val client = MarkReadRecordingClient(fake)
+        try {
+            val viewModel = ChatViewModel(conversationId = "c1", client = client, externalScope = scope)
+            viewModel.onScreenResumed()
+            assertEquals(listOf("c1" to 45L), client.markReadCalls, "进入页面照常已读初始窗口")
+            assertEquals(45L, viewModel.state.value.readSeq)
+            val markCallsBeforeReplay = client.markReadCalls.size
+
+            // I-07：warm/backfill/loadOlder 来的 replay 消息只合并窗口，不能触发已读上报。
+            fake.simulateIncomingMessage("c1", "历史回放消息", replay = true)
+            var state = viewModel.state.value
+            assertEquals(46, state.messages.size)
+            assertEquals(45L, state.readSeq, "replay 的 MessageAppended 不得推进 readSeq")
+            assertEquals(markCallsBeforeReplay, client.markReadCalls.size, "replay 的 MessageAppended 不得调 markReadLatest")
+            assertEquals(45L, fake.conversations().single { it.conversationId == "c1" }.readSeq)
+
+            // 普通新消息仍按 RESUMED 自动已读（不能把整个自动已读一刀切掉）。
+            fake.simulateIncomingMessage("c1", "真正的新消息")
+            state = awaitChatState(viewModel) { it.readSeq >= 47L }
+            assertEquals(47L, state.readSeq)
+            assertTrue(client.markReadCalls.size > markCallsBeforeReplay)
+            assertEquals(47L, client.markReadCalls.last().second)
+        } finally {
+            scope.cancel()
+            fake.stop()
+        }
+    }
+
+    @Test
     fun nonFatalErrorEventShowsResourceNotice() = runBlocking {
         val scope = testScope()
         val client = startedClient()
@@ -393,6 +429,247 @@ class ChatViewModelTest {
             scope.cancel()
             client.stop()
         }
+    }
+
+    @Test
+    fun warmPendingEmptyWindowShowsLoadingThenEmptyAfterConversationsChanged() = runBlocking {
+        val scope = testScope()
+        val client = startedClient()
+        try {
+            client.clearConversationMessages("c1")
+            client.seedWarmPendingForTest("c1")
+            val viewModel = ChatViewModel(conversationId = "c1", client = client, externalScope = scope)
+            assertEquals(ChatPhase.LOADING, viewModel.state.value.phase)
+            assertTrue(viewModel.state.value.awaitingWarmStart, "warm_pending 空窗口必须显示加载态，不能误报空态")
+            assertTrue(viewModel.state.value.messages.isEmpty())
+
+            val outcome = client.warmStartConversation("c1")
+            assertFalse(outcome.stale)
+            client.simulateConversationsChanged()
+            val settled = awaitChatState(viewModel) { !it.awaitingWarmStart }
+            assertEquals(ChatPhase.EMPTY, settled.phase)
+            assertTrue(settled.messages.isEmpty())
+        } finally {
+            scope.cancel()
+            client.stop()
+        }
+    }
+
+    @Test
+    fun conversationsChangedRechecksPendingForAnInitiallyEmptyChat() = runBlocking {
+        val scope = testScope()
+        val client = startedClient()
+        try {
+            client.clearConversationMessages("c1")
+            val viewModel = ChatViewModel(conversationId = "c1", client = client, externalScope = scope)
+            assertEquals(ChatPhase.EMPTY, viewModel.state.value.phase)
+            assertFalse(viewModel.state.value.awaitingWarmStart)
+
+            client.seedWarmPendingForTest("c1")
+            client.simulateConversationsChanged()
+            val awaiting = awaitChatState(viewModel) { it.awaitingWarmStart }
+            assertEquals(ChatPhase.LOADING, awaiting.phase, "新标记 pending 的空会话必须从空态切到加载态")
+        } finally {
+            scope.cancel()
+            client.stop()
+        }
+    }
+
+    @Test
+    fun warmStartReplayMessageRefreshesEmptyWaitingChat() = runBlocking {
+        val scope = testScope()
+        val client = startedClient()
+        try {
+            client.clearConversationMessages("c1")
+            client.seedWarmPendingForTest("c1")
+            val viewModel = ChatViewModel(conversationId = "c1", client = client, externalScope = scope)
+            assertEquals(ChatPhase.LOADING, viewModel.state.value.phase)
+
+            client.warmStartConversation("c1")
+            client.simulateIncomingMessage("c1", "窗口回放消息", replay = true)
+            assertEquals(ChatPhase.CONTENT, viewModel.state.value.phase)
+            assertEquals(1, viewModel.state.value.messages.size)
+            client.simulateConversationsChanged()
+            val settled = awaitChatState(viewModel) { !it.awaitingWarmStart }
+            assertEquals(ChatPhase.CONTENT, settled.phase)
+            assertEquals("窗口回放消息", settled.messages.single().text)
+        } finally {
+            scope.cancel()
+            client.stop()
+        }
+    }
+
+    @Test
+    fun remoteOlderRequiresUserGestureAndNeverWritesServerHasMoreToLocalPage() = runBlocking {
+        val scope = testScope()
+        val client = olderBoundaryClient()
+        try {
+            val viewModel = ChatViewModel(conversationId = "c1", client = client, externalScope = scope)
+            var state = viewModel.state.value
+            assertEquals(20, state.messages.size)
+            assertFalse(state.hasMore)
+            assertEquals(26L, state.headSeq)
+            assertTrue(state.canRequestRemoteOlder)
+
+            // 自动布局/首屏（userInitiated=false）不能回源；只有用户显式上滑才可。
+            viewModel.loadOlder(userInitiated = false)
+            assertTrue(client.loadOlderCalls.isEmpty())
+
+            viewModel.loadOlder(userInitiated = true)
+            assertEquals(listOf(Triple("c1", 26L, 50)), client.loadOlderCalls)
+            state = viewModel.state.value
+            assertEquals(30, state.messages.size)
+            assertFalse(state.hasMore, "serverHasMore=true 不能写回本地 MessagePage.hasMore")
+            assertEquals(true, state.remoteHasMore)
+            assertEquals(RemoteOlderState.IDLE, state.remoteOlderState)
+            assertEquals(16L, state.headSeq)
+
+            viewModel.loadOlder(userInitiated = true)
+            state = viewModel.state.value
+            assertEquals(2, client.loadOlderCalls.size)
+            assertEquals((1L..45L).toList(), state.messages.map { it.seq })
+            assertFalse(state.hasMore)
+            assertEquals(false, state.remoteHasMore)
+            assertEquals(RemoteOlderState.COMPLETED, state.remoteOlderState)
+
+            // 已完成：再次上滑不再回源。
+            viewModel.loadOlder(userInitiated = true)
+            assertEquals(2, client.loadOlderCalls.size)
+            assertEquals(RemoteOlderState.COMPLETED, viewModel.state.value.remoteOlderState)
+        } finally {
+            scope.cancel()
+            client.fake.stop()
+        }
+    }
+
+    @Test
+    fun remoteOlderFailureRetriesOnExplicitActionAndRetainsLocalWindow() = runBlocking {
+        val scope = testScope()
+        val client = olderBoundaryClient()
+        try {
+            client.failOnce = CoreException(CoreFailure.Transport(TransportKind.TIMEOUT, "timeout", true))
+            val viewModel = ChatViewModel(conversationId = "c1", client = client, externalScope = scope)
+            viewModel.loadOlder(userInitiated = true)
+            var state = viewModel.state.value
+            assertEquals(1, client.loadOlderCalls.size)
+            assertFalse(state.loadingOlder)
+            assertEquals(RemoteOlderState.FAILED, state.remoteOlderState)
+            assertNotNull(state.remoteOlderError)
+            assertNotNull(state.notice)
+            assertEquals(20, state.messages.size, "失败不能丢掉本地窗口")
+            assertFalse(state.hasMore)
+
+            viewModel.retryRemoteOlder()
+            state = viewModel.state.value
+            assertEquals(2, client.loadOlderCalls.size)
+            assertEquals(30, state.messages.size)
+            assertEquals(RemoteOlderState.IDLE, state.remoteOlderState)
+            assertEquals(true, state.remoteHasMore)
+            assertNull(state.remoteOlderError)
+            assertTrue(state.hasMore == false)
+        } finally {
+            scope.cancel()
+            client.fake.stop()
+        }
+    }
+
+    @Test
+    fun remoteOlderResultAfterClearEpochIsDiscarded() = runBlocking {
+        val scope = testScope()
+        val client = olderBoundaryClient()
+        try {
+            client.gate = CompletableDeferred()
+            val viewModel = ChatViewModel(conversationId = "c1", client = client, externalScope = scope)
+            viewModel.loadOlder(userInitiated = true)
+            assertTrue(viewModel.state.value.loadingOlder)
+            assertEquals(1, client.loadOlderCalls.size)
+
+            viewModel.onMenuAction(ChatMenuAction.CLEAR_MESSAGES)
+            viewModel.confirmClearMessages()
+            assertEquals(ChatPhase.EMPTY, viewModel.state.value.phase)
+            assertTrue(viewModel.state.value.messages.isEmpty())
+
+            client.gate!!.complete(Unit)
+            delay(20)
+            val state = viewModel.state.value
+            assertEquals(ChatPhase.EMPTY, state.phase)
+            assertTrue(state.messages.isEmpty(), "清空后迟到的远端页必须按 epoch 丢弃")
+            assertEquals(RemoteOlderState.IDLE, state.remoteOlderState)
+        } finally {
+            scope.cancel()
+            client.fake.stop()
+        }
+    }
+}
+
+/** 本地窗口止于 headSeq=26 且 hasMore=false；远端两页脚本用于 loadOlderMessages 测试。 */
+private class OlderBoundaryClient(
+    val fake: FakePodCoreClient,
+    private val localPage: MessagePage,
+    private val olderPages: Map<Long, MessagePage>,
+    private val outcomes: Map<Long, OlderHistoryOutcome>,
+) : PodCoreClient by fake {
+    val loadOlderCalls = mutableListOf<Triple<String, Long, Int>>()
+    var failOnce: CoreException? = null
+    var gate: CompletableDeferred<Unit>? = null
+
+    override suspend fun messagesLatest(conversationId: String, limit: Int): MessagePage =
+        if (conversationId == "c1") localPage else fake.messagesLatest(conversationId, limit)
+
+    override suspend fun messagesBefore(conversationId: String, beforeSeq: Long, limit: Int): MessagePage {
+        if (conversationId == "c1") olderPages[beforeSeq]?.let { return it }
+        return fake.messagesBefore(conversationId, beforeSeq, limit)
+    }
+
+    override suspend fun loadOlderMessages(
+        conversationId: String,
+        beforeSeq: Long,
+        limit: Int,
+    ): OlderHistoryOutcome {
+        loadOlderCalls += Triple(conversationId, beforeSeq, limit)
+        gate?.await()
+        failOnce?.let { failure ->
+            failOnce = null
+            throw failure
+        }
+        return outcomes[beforeSeq] ?: error("no scripted older outcome for beforeSeq=$beforeSeq")
+    }
+}
+
+private suspend fun olderBoundaryClient(): OlderBoundaryClient {
+    val fake = startedClient()
+    val all = fake.messagesLatest("c1", 100).messages
+    fun page(seqRange: LongRange, hasMore: Boolean = false): MessagePage {
+        val messages = all.filter { it.seq in seqRange }
+        return MessagePage(
+            messages = messages,
+            hasMore = hasMore,
+            headSeq = messages.firstOrNull()?.seq,
+            tailSeq = messages.lastOrNull()?.seq,
+            lastSeq = 45L,
+            localFloorSeq = 1L,
+        )
+    }
+    val outcomes = mapOf(
+        26L to OlderHistoryOutcome("c1", fetched = 10, applied = 10, headSeq = 16, tailSeq = 25, localFloorSeq = 15, serverHasMore = true, retainedFromSeq = 1),
+        16L to OlderHistoryOutcome("c1", fetched = 15, applied = 15, headSeq = 1, tailSeq = 15, localFloorSeq = 0, serverHasMore = false, retainedFromSeq = 1),
+    )
+    return OlderBoundaryClient(
+        fake = fake,
+        localPage = page(26L..45L),
+        olderPages = mapOf(26L to page(16L..25L), 16L to page(1L..15L)),
+        outcomes = outcomes,
+    )
+}
+
+private class MarkReadRecordingClient(
+    private val fake: FakePodCoreClient,
+) : PodCoreClient by fake {
+    val markReadCalls = mutableListOf<Pair<String, Long>>()
+
+    override suspend fun markRead(conversationId: String, readSeq: Long) {
+        markReadCalls += conversationId to readSeq
+        fake.markRead(conversationId, readSeq)
     }
 }
 

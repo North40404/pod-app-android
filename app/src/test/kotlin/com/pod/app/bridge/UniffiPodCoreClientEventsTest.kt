@@ -110,7 +110,8 @@ class UniffiPodCoreClientEventsTest {
             awaitUntil(description = "batch + synth") {
                 h.log.countOf<CoreEvent.MessageAppended>() == 2 &&
                     h.log.countOf<CoreEvent.MessageUpdated>() == 1 &&
-                    h.log.countOf<CoreEvent.ConversationChanged>() == 2
+                    h.log.countOf<CoreEvent.ConversationChanged>() == 2 &&
+                    h.log.countOf<CoreEvent.ConversationsChanged>() == 1
             }
 
             val appended = h.log.ofType<CoreEvent.MessageAppended>()
@@ -149,8 +150,12 @@ class UniffiPodCoreClientEventsTest {
             assertEquals(listOf("c1", "c2"), changed.map { it.conversation.conversationId })
             assertEquals("会话一", changed[0].conversation.title)
             assertEquals("会话二", changed[1].conversation.title)
-            // 合成事件追加在本批事件之后。
-            assertTrue(h.log.events.takeLast(2).all { it is CoreEvent.ConversationChanged })
+            // H4：合成 ConversationChanged 之后追加一条 ConversationsChanged，强制完整快照重查。
+            val snapshotRefresh = h.log.ofType<CoreEvent.ConversationsChanged>().single()
+            assertEquals(2, snapshotRefresh.count)
+            val tail = h.log.events.takeLast(3)
+            assertTrue(tail[0] is CoreEvent.ConversationChanged && tail[1] is CoreEvent.ConversationChanged, "批末先按 touched 发 ConversationChanged")
+            assertTrue(tail[2] is CoreEvent.ConversationsChanged, "ConversationsChanged 在批末最后")
         } finally {
             h.client.stop()
             h.close()

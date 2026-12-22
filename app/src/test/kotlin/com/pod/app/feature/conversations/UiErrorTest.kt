@@ -94,6 +94,24 @@ class UiErrorTest {
     }
 
     @Test
+    fun mapsGroupProtocolCodesToLocalGroupCopy() {
+        val expectations = mapOf(
+            CoreErrorCodes.INVALID_GROUP_NAME to "群聊名称需为 1–40 个字符，且不能包含控制字符",
+            CoreErrorCodes.INVALID_MEMBER to "成员无效或无法加入该群聊",
+            CoreErrorCodes.NOT_GROUP_OWNER to "只有群主可以执行此操作",
+            CoreErrorCodes.CANNOT_REMOVE_OWNER to "不能移除群主",
+            CoreErrorCodes.AGENT_INVITE_DISABLED to "已关闭 agent 邀请",
+            CoreErrorCodes.GROUP_NOT_FOUND to "群聊不存在或已被解散",
+            CoreErrorCodes.ALREADY_MEMBER to "该 agent 已在群聊中",
+            CoreErrorCodes.MEMBER_LIMIT_EXCEEDED to "群成员数量已达上限",
+            CoreErrorCodes.FORBIDDEN_ROLE to "当前身份无权管理群聊",
+        )
+        for ((code, expected) in expectations) {
+            assertEquals(expected, protocol(code).userMessage().resolveForTest(), code)
+        }
+    }
+
+    @Test
     fun mapsTransportKindsToResourceCopy() {
         assertEquals(
             "网络连接失败，请检查网络后重试",

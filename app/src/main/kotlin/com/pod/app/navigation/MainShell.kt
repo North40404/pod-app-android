@@ -34,9 +34,14 @@ import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.platform.LocalContext
 import com.pod.app.bridge.PodCoreClient
+import com.pod.app.feature.attachments.outgoing.AttachmentUploadHostViewModel
+import com.pod.app.feature.attachments.outgoing.AttachmentUploadStore
+import com.pod.app.feature.attachments.outgoing.OutgoingAttachmentStaging
+import com.pod.app.feature.attachments.outgoing.outgoingStagingDir
 import com.pod.app.feature.contacts.ContactsRoute
 import com.pod.app.feature.conversations.ChatScreen
 import com.pod.app.feature.conversations.ConversationsScreen
+import com.pod.app.feature.conversations.GroupInfoRoute
 import com.pod.app.feature.drive.DriveScreen
 import com.pod.app.feature.moments.MomentsRoute
 import com.pod.app.feature.notifications.NotificationPermissionChecker
@@ -44,8 +49,10 @@ import com.pod.app.feature.notifications.NotificationTester
 import com.pod.app.feature.podsystem.PodSystemContract
 import com.pod.app.feature.podsystem.PodSystemScreen
 import com.pod.app.feature.podsystem.PodSystemStore
+import com.pod.app.feature.profile.ProfileRoute
 import com.pod.app.feature.settings.SettingsRoute
 import com.pod.app.platform.AppPrefs
+import com.pod.app.platform.attachments.AndroidAttachmentSource
 import com.pod.app.perf.PerfTrace
 import com.pod.app.perf.rememberFirstDrawPerfModifier
 import kotlinx.coroutines.delay
@@ -105,11 +112,37 @@ internal fun MainShell(
         ?: TopLevelDestination.Conversations
 
     var openChatId by rememberSaveable { mutableStateOf<String?>(null) }
+    // task-104：本次进入聊天的 titleHint（列表 ConversationSummary.title / 联系人 agent name / 群 title）。
+    // 仅与当前 openChatId 同生命周期；关闭/切会话/通知无 hint 路径会清空，绝不做跨会话全局缓存。
+    var openChatTitleHint by rememberSaveable { mutableStateOf<String?>(null) }
+    // 联系人页群聊行齿轮直达的群聊信息覆盖层（独立全屏；返回/解散都回联系人）。
+    var contactGroupInfoId by rememberSaveable { mutableStateOf<String?>(null) }
+    // 每次进入联系人 Tab / 从群聊信息返回时自增，触发联系人目录重读（含 active group 过滤）。
+    var contactsRefreshEpoch by rememberSaveable { mutableIntStateOf(0) }
+    var profileOpen by rememberSaveable { mutableStateOf(false) }
+    var profileOpenEpoch by rememberSaveable { mutableIntStateOf(0) }
     var tabClickEpoch by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(selected) {
+        if (selected == TopLevelDestination.Contacts) contactsRefreshEpoch += 1
+    }
+
     // 会话级 ViewModel 的 owner 挂在 Activity（而非 remember）上：配置变更（旋转）只重建组合，
     // 不重建 ChatViewModel/AttachmentViewModel → 在途下载、reader/viewer、聊天状态保留。
     // 关闭会话/切会话/退出登录（非配置销毁）才清空并回收。
     val chatStoreHost: ChatStoreHostViewModel = viewModel()
+    // 账号级待发附件状态（Activity 级 ViewModel）：旋转/切换会话保留；登出/换号由 store 观察 sessionState 清。
+    // SAF content URI 只经 AndroidAttachmentSource 复制到 app 私有 cache/outgoing-upload/<id>.part，不进 FFI。
+    val appContext = LocalContext.current.applicationContext
+    val attachmentUploadHost: AttachmentUploadHostViewModel = viewModel(key = "attachment_upload_host") {
+        AttachmentUploadHostViewModel(
+            client = core,
+            staging = OutgoingAttachmentStaging(
+                rootDir = outgoingStagingDir(appContext.filesDir),
+                source = AndroidAttachmentSource(appContext),
+            ),
+        )
+    }
     val activity = LocalContext.current.findActivity()
     DisposableEffect(chatStoreHost) {
         onDispose { if (activity?.isChangingConfigurations != true) chatStoreHost.closeCurrent() }
@@ -117,44 +150,82 @@ internal fun MainShell(
 
     // 当前打开的会话 id 上报给根路由（通知协调器用于「正在查看该会话不通知」）。
     LaunchedEffect(openChatId) {
-        if (openChatId == null) chatStoreHost.closeCurrent()
+        if (openChatId == null) {
+            chatStoreHost.closeCurrent()
+            openChatTitleHint = null
+        }
         onActiveConversationChanged(openChatId)
+        // host-only warm-start 优先级：当前打开的会话最高；null/空串清除前台标记。
+        core.hintWarmStartConversation(openChatId.orEmpty(), foreground = true)
     }
     DisposableEffect(Unit) {
-        onDispose { onActiveConversationChanged(null) }
+        onDispose {
+            onActiveConversationChanged(null)
+            core.hintWarmStartConversation("", foreground = true)
+        }
     }
 
     // 通知点击（或其它来源）的待打开会话：消费一次后清 pending；登录门禁由 PodApp 负责（MainShell 只在已登录时组合）。
     LaunchedEffect(pendingConversationId) {
         val conversationId = pendingConversationId?.trim().orEmpty()
         if (conversationId.isEmpty()) return@LaunchedEffect
+        profileOpen = false
+        contactGroupInfoId = null
         selectedRoute = TopLevelDestination.Conversations.route
         if (openChatId != conversationId) {
             PerfTrace.begin(PerfTrace.OP_CHAT)
             openChatId = conversationId
+            // 通知 pendingConversationId 只有 id、没有标题：清掉上一个会话的 hint，显示加载占位。
+            openChatTitleHint = null
         }
         onPendingConversationConsumed()
     }
 
-    val openChat: (String) -> Unit = { conversationId ->
-        if (conversationId.isNotBlank() && openChatId != conversationId) {
-            PerfTrace.begin(PerfTrace.OP_CHAT)
-            openChatId = conversationId
+    /** 打开聊天：titleHint 来自列表行 title / 联系人 agent name / 群 title；无 hint 传 null。 */
+    val openChat: (String, String?) -> Unit = { conversationId, titleHint ->
+        if (conversationId.isNotBlank()) {
+            profileOpen = false
+            contactGroupInfoId = null
+            if (openChatId != conversationId) {
+                PerfTrace.begin(PerfTrace.OP_CHAT)
+                openChatId = conversationId
+            }
+            openChatTitleHint = titleHint?.takeIf { it.isNotBlank() }
         }
     }
-    val closeChat: () -> Unit = { openChatId = null }
+    val closeChat: () -> Unit = {
+        openChatId = null
+        openChatTitleHint = null
+        // 从联系人打开的聊天返回时，刷新联系人目录（群名/成员/隐藏状态可能已变）。
+        if (selected == TopLevelDestination.Contacts) contactsRefreshEpoch += 1
+    }
+    val openProfile: () -> Unit = {
+        contactGroupInfoId = null
+        profileOpenEpoch += 1
+        profileOpen = true
+    }
+    val closeContactGroupInfo: () -> Unit = {
+        contactGroupInfoId = null
+        contactsRefreshEpoch += 1
+    }
     // 隐藏会话成功（Android 定案）：关闭聊天覆盖层并回到会话列表 tab——即使当前是从联系人等
     // 其它 tab 打开的聊天，也把 selectedRoute 切回 Conversations。
     val onChatHidden: () -> Unit = {
         selectedRoute = TopLevelDestination.Conversations.route
         openChatId = null
+        openChatTitleHint = null
     }
 
     BackHandler(
-        enabled = openChatId != null || selected != TopLevelDestination.Conversations,
+        enabled = contactGroupInfoId != null || openChatId != null || profileOpen ||
+            selected != TopLevelDestination.Conversations,
     ) {
-        if (openChatId != null) {
-            openChatId = null
+        if (contactGroupInfoId != null) {
+            closeContactGroupInfo()
+        } else if (profileOpen) {
+            profileOpen = false
+        } else if (openChatId != null) {
+            closeChat()
         } else {
             selectedRoute = TopLevelDestination.Conversations.route
         }
@@ -186,6 +257,9 @@ internal fun MainShell(
                 notificationTester = notificationTester,
                 podSystem = podSystem,
                 onOpenConversation = openChat,
+                onOpenProfile = openProfile,
+                onOpenGroupInfo = { contactGroupInfoId = it },
+                contactsRefreshEpoch = contactsRefreshEpoch,
                 onSettingsLoggedOut = {
                     selectedRoute = TopLevelDestination.Conversations.route
                 },
@@ -214,15 +288,83 @@ internal fun MainShell(
             )
             ChatOverlay(
                 conversationId = conversationId,
+                titleHint = openChatTitleHint,
                 core = core,
                 appPrefs = appPrefs,
                 podSystem = podSystem,
                 chatStoreHost = chatStoreHost,
+                attachmentStore = attachmentUploadHost.store,
                 onBack = closeChat,
                 onHidden = onChatHidden,
             )
         }
+        if (profileOpen) {
+            // 设置「用户资料」与联系人「我」行的共同目的地；Activity 级 ViewModel 持续存在，
+            // openEpoch 只在真正重新进入时递增（旋转保留未保存草稿）。
+            ProfileRoute(
+                podCore = core,
+                openEpoch = profileOpenEpoch,
+                onBack = { profileOpen = false },
+                modifier = Modifier.fillMaxSize().safeDrawingPadding(),
+            )
+        }
+        contactGroupInfoId?.let { groupId ->
+            // 联系人页群聊行齿轮：独立全屏群聊信息，不经过 ChatOverlay；返回/解散都直接回联系人。
+            // scrim 吞掉空白处点击，防止点到底栏/背后联系人行。
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    ),
+            )
+            ContactGroupInfoOverlay(
+                conversationId = groupId,
+                core = core,
+                onBack = closeContactGroupInfo,
+                onDissolved = closeContactGroupInfo,
+            )
+        }
     }
+}
+
+/**
+ * 联系人页齿轮直达的群聊信息覆盖层。
+ *
+ * 复用 [GroupInfoRoute]（同一套群管理状态机/UI），用独立的 ViewModelStoreOwner，
+ * 关闭时 clear()（不会把 GroupInfoViewModel 泄漏到 Activity 作用域）；旋转时重新 load。
+ */
+@Composable
+private fun ContactGroupInfoOverlay(
+    conversationId: String,
+    core: PodCoreClient,
+    onBack: () -> Unit,
+    onDissolved: () -> Unit,
+) {
+    val owner = remember(conversationId) { ContactGroupInfoStoreOwner() }
+    DisposableEffect(owner) {
+        onDispose { owner.viewModelStore.clear() }
+    }
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = androidx.compose.material3.MaterialTheme.colorScheme.background,
+    ) {
+        CompositionLocalProvider(LocalViewModelStoreOwner provides owner) {
+            GroupInfoRoute(
+                conversationId = conversationId,
+                client = core,
+                onBack = onBack,
+                onDissolved = onDissolved,
+                modifier = Modifier.fillMaxSize().safeDrawingPadding(),
+            )
+        }
+    }
+}
+
+private class ContactGroupInfoStoreOwner : ViewModelStoreOwner {
+    override val viewModelStore = ViewModelStore()
 }
 
 /**
@@ -242,7 +384,10 @@ private fun KeepAliveTabs(
     notificationPermission: NotificationPermissionChecker,
     notificationTester: NotificationTester?,
     podSystem: PodSystemStore,
-    onOpenConversation: (String) -> Unit,
+    onOpenConversation: (String, String?) -> Unit,
+    onOpenProfile: () -> Unit,
+    onOpenGroupInfo: (String) -> Unit,
+    contactsRefreshEpoch: Int,
     onSettingsLoggedOut: () -> Unit,
     onSettingsWipeCompleted: () -> Unit,
     onSettingsServerChanged: (String) -> Unit,
@@ -286,6 +431,9 @@ private fun KeepAliveTabs(
                             notificationTester = notificationTester,
                             podSystem = podSystem,
                             onOpenConversation = onOpenConversation,
+                            onOpenProfile = onOpenProfile,
+                            onOpenGroupInfo = onOpenGroupInfo,
+                            contactsRefreshEpoch = contactsRefreshEpoch,
                             onSettingsLoggedOut = onSettingsLoggedOut,
                             onSettingsWipeCompleted = onSettingsWipeCompleted,
                             onSettingsServerChanged = onSettingsServerChanged,
@@ -316,7 +464,10 @@ private fun TopLevelTabContent(
     notificationPermission: NotificationPermissionChecker,
     notificationTester: NotificationTester?,
     podSystem: PodSystemStore,
-    onOpenConversation: (String) -> Unit,
+    onOpenConversation: (String, String?) -> Unit,
+    onOpenProfile: () -> Unit,
+    onOpenGroupInfo: (String) -> Unit,
+    contactsRefreshEpoch: Int,
     onSettingsLoggedOut: () -> Unit,
     onSettingsWipeCompleted: () -> Unit,
     onSettingsServerChanged: (String) -> Unit,
@@ -330,6 +481,9 @@ private fun TopLevelTabContent(
         TopLevelDestination.Contacts -> ContactsRoute(
             podCore = core,
             onOpenConversation = onOpenConversation,
+            onOpenProfile = onOpenProfile,
+            onOpenGroupInfo = onOpenGroupInfo,
+            refreshEpoch = contactsRefreshEpoch,
         )
         TopLevelDestination.Moments -> MomentsRoute(podCore = core)
         TopLevelDestination.Drive -> DriveScreen()
@@ -338,6 +492,7 @@ private fun TopLevelTabContent(
             appPrefs = appPrefs,
             notificationPermission = notificationPermission,
             notificationTester = notificationTester,
+            onOpenProfile = onOpenProfile,
             onLoggedOut = onSettingsLoggedOut,
             onWipeCompleted = onSettingsWipeCompleted,
             onServerChanged = { onSettingsServerChanged(it) },
@@ -348,10 +503,12 @@ private fun TopLevelTabContent(
 @Composable
 private fun ChatOverlay(
     conversationId: String,
+    titleHint: String?,
     core: PodCoreClient,
     appPrefs: AppPrefs,
     podSystem: PodSystemStore,
     chatStoreHost: ChatStoreHostViewModel,
+    attachmentStore: AttachmentUploadStore,
     onBack: () -> Unit,
     onHidden: () -> Unit,
 ) {
@@ -374,23 +531,41 @@ private fun ChatOverlay(
     // 每个打开中的会话一个独立 ViewModelStore；owner 由 Activity 级 ChatStoreHostViewModel 持有，
     // 跨配置变更存活；关闭/切会话时由 host 清空（见 MainShell 的 openChatId 回调）。
     val owner = chatStoreHost.ownerFor(conversationId)
+    // 群聊信息是独立全屏覆盖子页（不是弹窗）：在聊天覆盖层之上切换，返回回到聊天。
+    var groupInfoOpen by rememberSaveable(conversationId) { mutableStateOf(false) }
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = androidx.compose.material3.MaterialTheme.colorScheme.background,
     ) {
         CompositionLocalProvider(LocalViewModelStoreOwner provides owner) {
-            ChatScreen(
-                conversationId = conversationId,
-                client = core,
-                appPrefs = appPrefs,
-                onBack = onBack,
-                onHidden = onHidden,
-                // ChatScreen 内部保留 imePadding；safeDrawing 先处理状态栏/导航栏/IME 的消费，
-                // 避免与宿主 Scaffold 的 padding 叠加。
-                modifier = Modifier
-                    .fillMaxSize()
-                    .safeDrawingPadding(),
-            )
+            if (groupInfoOpen) {
+                GroupInfoRoute(
+                    conversationId = conversationId,
+                    client = core,
+                    onBack = { groupInfoOpen = false },
+                    onDissolved = {
+                        groupInfoOpen = false
+                        onHidden()
+                    },
+                    modifier = Modifier.fillMaxSize().safeDrawingPadding(),
+                )
+            } else {
+                ChatScreen(
+                    conversationId = conversationId,
+                    titleHint = titleHint,
+                    client = core,
+                    appPrefs = appPrefs,
+                    attachmentStore = attachmentStore,
+                    onBack = onBack,
+                    onHidden = onHidden,
+                    onOpenGroupInfo = { groupInfoOpen = true },
+                    // ChatScreen 内部保留 imePadding；safeDrawing 先处理状态栏/导航栏/IME 的消费，
+                    // 避免与宿主 Scaffold 的 padding 叠加。
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .safeDrawingPadding(),
+                )
+            }
         }
     }
 }

@@ -56,7 +56,8 @@ class ContactsViewModelTest {
     @Test
     fun `加载自有 agent 列表并映射错误分支`() = runBlocking {
         core.start()
-        val viewModel = ContactsViewModel(core, scope)
+        val client = FailNextAgentsClient(core)
+        val viewModel = ContactsViewModel(client, scope)
 
         val state = viewModel.uiState.awaitWhere { it.load is ContactsLoadState.Content }
         val load = state.load as ContactsLoadState.Content
@@ -69,8 +70,9 @@ class ContactsViewModelTest {
         assertEquals("c1", agent.conversationId)
         assertNull(state.banner)
 
-        // core 停止后刷新：保留旧列表，错误以中文横幅展示（不静默、不崩溃）。
-        core.stop()
+        // 临时刷新失败（不是登出）：保留旧列表，错误以中文横幅展示（不静默、不崩溃）。
+        // 注：登出（sessionState→LoggedOut）现在必须清空旧列表，见 ContactsSessionScopeTest。
+        client.nextAgentsFailure = CoreFailure.NotReady("transient_refresh_failure")
         viewModel.refresh()
         val failed = viewModel.uiState.awaitWhere { it.banner != null }
         assertEquals(1, failed.agents.size, "刷新失败不应清空已有 agent 列表")
@@ -79,6 +81,37 @@ class ContactsViewModelTest {
             bannerText.contains("服务尚未就绪"),
             "错误应按 CoreFailure.code 映射中文，实际：$bannerText",
         )
+    }
+
+
+    @Test
+    fun `silent refresh does not show spinner while manual refresh does`() = runBlocking {
+        core.start()
+        val client = GateAgentsClient(core)
+        val viewModel = ContactsViewModel(client, scope)
+        viewModel.uiState.awaitWhere { it.load is ContactsLoadState.Content && !it.refreshing }
+
+        // 静默刷新在 gate 挂起期间：内容保持、refreshing 不变 false。
+        val silentGate = CompletableDeferred<Unit>()
+        client.gate = silentGate
+        viewModel.refreshSilently()
+        assertEquals(2, client.agentsCalls)
+        assertFalse(viewModel.uiState.value.refreshing)
+        assertTrue(viewModel.uiState.value.load is ContactsLoadState.Content)
+        silentGate.complete(Unit)
+        // Unconfined 下 complete 后刷新同步收尾。
+        viewModel.uiState.awaitWhere { it.load is ContactsLoadState.Content && !it.refreshing }
+        assertFalse(viewModel.uiState.value.refreshing)
+
+        // 手动刷新仍必须显示 refreshing=true，完成后恢复。
+        val manualGate = CompletableDeferred<Unit>()
+        client.gate = manualGate
+        viewModel.refresh()
+        assertEquals(3, client.agentsCalls)
+        assertTrue(viewModel.uiState.value.refreshing, "手动刷新应显示刷新动效")
+        manualGate.complete(Unit)
+        viewModel.uiState.awaitWhere { it.load is ContactsLoadState.Content && !it.refreshing }
+        assertFalse(viewModel.uiState.value.refreshing)
     }
 
     @Test
@@ -121,6 +154,7 @@ class ContactsViewModelTest {
         viewModel.openConversation(created.agentId)
         val opened = withTimeout(2_000) { viewModel.events.first() }
         check(opened is ContactsEvent.OpenConversation) { "期望 OpenConversation，实际：$opened" }
+        assertEquals("资料助手 v2", opened.titleHint, "打开 DM 时带 agent name titleHint（task-104）")
         val conversationId = opened.conversationId
         val conversation = core.conversations().single { it.conversationId == conversationId }
         assertEquals(ConversationType.DM_AGENT, conversation.type)
@@ -340,6 +374,56 @@ class ContactsViewModelTest {
         )
         assertNull(AgentInputRules.validateName("资料助手"))
     }
+
+    @Test
+    fun `编辑自有 agent 可改头像并清空且新建模式不提供头像`() = runBlocking {
+        core.start()
+        val viewModel = ContactsViewModel(core, scope)
+        val initial = viewModel.uiState.awaitWhere { it.load is ContactsLoadState.Content }
+        val original = initial.agents.single()
+        val avatar = "data:image/jpeg;base64,AAAA"
+
+        viewModel.openEditDialog(original)
+        assertEquals(original.avatar, viewModel.uiState.value.editor?.originalAvatar)
+        viewModel.updateEditorAvatar(avatar)
+        viewModel.saveEditor()
+        val edited = viewModel.uiState.awaitWhere { state ->
+            state.editor == null && state.agents.any { it.avatar == avatar }
+        }
+        assertEquals(avatar, edited.agents.single().avatar)
+        assertEquals(avatar, core.agents().single().avatar)
+
+        val withAvatar = edited.agents.single()
+        viewModel.openEditDialog(withAvatar)
+        viewModel.updateEditorAvatar(null)
+        viewModel.saveEditor()
+        val cleared = viewModel.uiState.awaitWhere { state ->
+            state.editor == null && state.agents.any { it.avatar == null }
+        }
+        assertNull(cleared.agents.single().avatar)
+        assertNull(core.agents().single().avatar)
+
+        // 新建时不能传头像（createAgent FFI 无 avatar）；创建表单草稿保证不会误带。
+        viewModel.openCreateDialog()
+        viewModel.updateEditorAvatar(avatar)
+        assertNull(viewModel.uiState.value.editor?.avatar)
+        viewModel.dismissEditor()
+    }
+}
+
+/** 测试用：下一次 `agents()` 抛指定 [CoreFailure]（不改变 sessionState，区别于登出）。 */
+private class FailNextAgentsClient(
+    private val delegate: FakePodCoreClient,
+) : PodCoreClient by delegate {
+    var nextAgentsFailure: CoreFailure? = null
+
+    override suspend fun agents(): List<AgentSummary> {
+        nextAgentsFailure?.let {
+            nextAgentsFailure = null
+            throw CoreException(it)
+        }
+        return delegate.agents()
+    }
 }
 
 /**
@@ -397,3 +481,18 @@ private class DeleteFlowClient(
 /** 等待 UiState 满足条件（2s 超时；`Unconfined` 下通常已同步就绪）。 */
 private suspend fun <T> StateFlow<T>.awaitWhere(predicate: (T) -> Boolean): T =
     withTimeout(2_000) { first(predicate) }
+
+/** 测试用：在 `agents()` 处挂起，观察刷新期间的 refreshing 状态。 */
+private class GateAgentsClient(
+    private val delegate: FakePodCoreClient,
+) : PodCoreClient by delegate {
+    var gate: CompletableDeferred<Unit>? = null
+    var agentsCalls: Int = 0
+        private set
+
+    override suspend fun agents(): List<AgentSummary> {
+        agentsCalls += 1
+        gate?.await()
+        return delegate.agents()
+    }
+}

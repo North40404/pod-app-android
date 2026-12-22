@@ -54,6 +54,17 @@ class UniffiPodCoreClientM2ClosingTest {
         h.log.clear()
     }
 
+    /** H1/FFI17：打开 online gate（backfill/warm scheduler 仅在已认证且在线时消费 next）。 */
+    private suspend fun goOnline(h: ClientHarness) {
+        h.handle.enqueue(FfiEvent.ConnectionChanged(phase = FfiSyncPhase.ONLINE, reconnectAttempt = 0u))
+        h.client.wakeEventPump()
+        awaitUntil(description = "scheduler ONLINE trigger") {
+            h.handle.syncSchedulerTriggerCalls.contains(SyncSchedulerTrigger.ONLINE)
+        }
+        delay(20)
+        h.log.clear()
+    }
+
     private fun gap(
         conversationId: String = "c1",
         afterSeq: Long = 1L,
@@ -115,6 +126,7 @@ class UniffiPodCoreClientM2ClosingTest {
         try {
             h.start()
             authenticate(h)
+            goOnline(h)
             val started = CountDownLatch(1)
             val release = CountDownLatch(1)
             h.handle.backfillHandler = { call ->
@@ -124,11 +136,12 @@ class UniffiPodCoreClientM2ClosingTest {
                 }
                 BackfillResult(1, 1, call.untilSeq, complete = true)
             }
-            // 同一批两个缺口：c1 active（阻塞中），c2 在队列中；命令 401 必须清掉 c2 与 active epoch。
-            h.handle.enqueue(
-                gap("c1", 1L, 2L),
-                gap("c2", 1L, 2L),
-            )
+            // FFI17：scheduler 的 next 依次给 c1 active（阻塞中）与 c2；命令 401 reset 后 c2 不得再执行。
+            val script = SyncSchedulerScript(h)
+            script.backfillAction(jobId = 1L, conversationId = "c1", afterSeq = 1L, untilSeq = 2L)
+            script.backfillAction(jobId = 2L, conversationId = "c2", afterSeq = 1L, untilSeq = 2L)
+            script.arm()
+            h.client.wakeEventPump()
             assertTrue(started.await(2, TimeUnit.SECONDS))
             h.handle.devicesFailure = FfiException.AuthRequired("device_revoked")
             val command = async(Dispatchers.Default) { failureOf { h.client.devices() } }
@@ -443,12 +456,16 @@ class UniffiPodCoreClientM2ClosingTest {
         try {
             h.start()
             authenticate(h)
+            goOnline(h)
             assertTrue(h.prefs.autoLoginAllowed)
             h.log.clear()
             h.handle.backfillHandler = {
                 throw FfiException.Local(FfiLocalErrorKind.CRYPTO, "keystore unavailable")
             }
-            h.handle.enqueue(gap("c1", 1L, 2L))
+            val script = SyncSchedulerScript(h)
+            script.backfillAction(jobId = 1L, conversationId = "c1", afterSeq = 1L, untilSeq = 2L)
+            script.arm()
+            h.client.wakeEventPump()
             awaitUntil(description = "backfill local crypto disables flag") {
                 !h.prefs.autoLoginAllowed && h.handle.backfillCalls.size == 1
             }
@@ -575,6 +592,7 @@ class UniffiPodCoreClientM2ClosingTest {
         try {
             h.start()
             authenticate(h)
+            goOnline(h)
             val started = CountDownLatch(1)
             val release = CountDownLatch(1)
             h.handle.backfillHandler = { call ->
@@ -586,7 +604,12 @@ class UniffiPodCoreClientM2ClosingTest {
                     BackfillResult(1, 1, call.untilSeq, complete = true)
                 }
             }
-            h.handle.enqueue(gap("c1", 1L, 5L))
+            // 两条 next action 模拟 active + 后续 continuation；configure 的 reset 必须让第二条不再执行。
+            val script = SyncSchedulerScript(h)
+            script.backfillAction(jobId = 1L, conversationId = "c1", afterSeq = 1L, untilSeq = 5L)
+            script.backfillAction(jobId = 2L, conversationId = "c1", afterSeq = 2L, untilSeq = 5L)
+            script.arm()
+            h.client.wakeEventPump()
             assertTrue(started.await(2, TimeUnit.SECONDS))
             val switch = async(Dispatchers.Default) {
                 h.client.configureServer("https://new.example.com/")

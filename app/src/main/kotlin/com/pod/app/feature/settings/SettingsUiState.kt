@@ -1,10 +1,14 @@
 package com.pod.app.feature.settings
 
 import com.pod.app.bridge.AccountInfo
+import com.pod.app.bridge.AttachmentCleanupPreview
+import com.pod.app.bridge.AttachmentCleanupScope
+import com.pod.app.bridge.AttachmentUsage
 import com.pod.app.bridge.DeviceInfo
 import com.pod.app.bridge.DeviceRequestState
 import com.pod.app.bridge.PendingRequest
 import com.pod.app.bridge.SessionState
+import com.pod.app.bridge.bucketFor
 import com.pod.app.ui.text.UiMessage
 
 
@@ -115,6 +119,31 @@ data class DeviceRenameState(
     val error: UiMessage? = null,
 )
 
+
+/**
+ * 服务器附件清理弹窗状态（task-64）。
+ *
+ * - [preview] 只在打开弹窗时由 server 拉取一次（scope 切换/重试不重复预取，无持久缓存、无日期计算）；
+ * - [scope] 默认 `7 天外`；按 preview 的 bucket 展示 count/bytes；
+ * - [confirmVisible] 普通二次确认层；[cleaning] 提交中（防双击）。
+ */
+data class AttachmentCleanupDialogState(
+    val loading: Boolean = true,
+    val preview: AttachmentCleanupPreview? = null,
+    val error: UiMessage? = null,
+    val scope: AttachmentCleanupScope = AttachmentCleanupScope.OLDER_THAN_7D,
+    val confirmVisible: Boolean = false,
+    val cleaning: Boolean = false,
+) {
+    val selectedBucket get() = preview?.bucketFor(scope)
+    val selectedFileCount: Long get() = selectedBucket?.fileCount ?: 0L
+    val selectedBytes: Long get() = selectedBucket?.bytes ?: 0L
+
+    /** 主按钮「清理…」可点：preview 已到、非 loading/cleaning，且当前范围 count>0。 */
+    val canRequestCleanup: Boolean
+        get() = preview != null && !loading && !cleaning && selectedFileCount > 0L
+}
+
 /**
  * 设置页 UiState（分节：账号与信任设备 / 服务器 / 通知 / 外观 / 文件与缓存 / 关于；「待批准请求」单列）。
  *
@@ -166,6 +195,12 @@ data class SettingsUiState(
     val attachmentDownloadTreeUri: String? = null,
     /** 「清空本地缓存」正在执行（IO 删除中，按钮禁用）。 */
     val attachmentCacheClearing: Boolean = false,
+    /** 服务器附件用量（usage 包含 pending+attached；server 权威；preview/cleanup 成功也会校准）。 */
+    val attachmentUsage: AttachmentUsage? = null,
+    val attachmentUsageLoading: Boolean = false,
+    val attachmentUsageError: UiMessage? = null,
+    /** 非空即展示「清理服务器附件」弹窗；普通二次确认层由内部 confirmVisible 控制。 */
+    val attachmentCleanupDialog: AttachmentCleanupDialogState? = null,
     val serverBaseUrl: String = "",
     val serverEditor: ServerEditorState? = null,
     val serverSwitchConfirm: ServerSwitchConfirmState? = null,

@@ -43,6 +43,9 @@ internal object RootNoticePolicy {
             if (event.state is SessionState.Authenticated) null else current
         }
 
+        // FFI19：本地 pin/mute 偏好变化不改根级一次性提示。
+        is CoreEvent.ConversationPreferenceChanged -> current
+
         else -> current
     }
 

@@ -1,6 +1,8 @@
 package com.pod.app.bridge
 
 import com.pod.core.FfiAttachmentProgress
+import com.pod.core.FfiDownloadClass
+import com.pod.core.FfiDownloadOrigin
 import com.pod.core.FfiEvent
 import com.pod.core.FfiException
 import com.pod.core.FfiLoginResult
@@ -17,9 +19,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
 /**
- * FFI interface 9（可读进度/可取消附件下载）的 Kotlin bridge 测试：
- * 进度映射（0 → n、total null/有）、`cancel()` → FFI handle.cancel()、排队取消不触 FFI、
- * waitResult 不占 ffiGate、401/旧代次收尾、旧 downloadAttachment 回归。
+ * FFI interface 16（可读进度/可取消/class+origin/ack 的附件下载订阅）Kotlin bridge 测试：
+ * 进度映射（0 → n、total null/有）、class+origin 转发、ackProcessed 前不销毁 handle、取消/旧代次、
+ * 无 Kotlin downloadGate、401 收尾、旧 downloadAttachment 回归。
  */
 class UniffiPodCoreClientDownloadProgressTest {
 
@@ -73,9 +75,23 @@ class UniffiPodCoreClientDownloadProgressTest {
                 download.progress(),
                 "成功后最终 received == waitResult 返回字节数",
             )
-            awaitUntil(description = "FFI handle destroyed") { fake.destroyCalls.get() == 1 }
+            // FFI16：成功订阅在宿主处理完成前不得 ack/destroy；drop 兜底存在，但必须显式 ack。
+            assertEquals(0, fake.ackCalls.get(), "awaitResult 成功时不自动 ack（要等 decode/preview/fanout）")
+            assertEquals(0, fake.destroyCalls.get(), "未 ack 前保留 native handle，permit 未释放")
+            download.ackProcessed()
+            assertEquals(1, fake.ackCalls.get())
+            awaitUntil(description = "FFI handle destroyed after ack") { fake.destroyCalls.get() == 1 }
+            download.ackProcessed() // 幂等：不重复 ack/destroy
+            assertEquals(1, fake.ackCalls.get())
+            assertEquals(1, fake.destroyCalls.get())
             assertEquals(1, fake.waitResultCalls.get())
             assertEquals(listOf(fileId to dest), h.handle.attachmentStartCalls)
+            assertEquals(
+                FfiDownloadClass.CHAT_ATTACH,
+                h.handle.attachmentStartClassCalls.single().downloadClass,
+                "默认 startAttachmentDownload 仍是 CHAT_ATTACH + EXPLICIT（旧调用兼容）",
+            )
+            assertEquals(FfiDownloadOrigin.EXPLICIT, h.handle.attachmentStartClassCalls.single().downloadOrigin)
             assertTrue(h.handle.attachmentDownloadCalls.isEmpty(), "新 API 不应走旧 downloadAttachmentToPath")
         } finally {
             release.countDown()
@@ -108,6 +124,8 @@ class UniffiPodCoreClientDownloadProgressTest {
             assertEquals(48L, download.awaitResult())
             assertEquals(AttachmentDownloadProgress(48L, null), download.progress())
             assertNull(download.progress().fraction)
+            download.ackProcessed()
+            awaitUntil(description = "ack 后 destroy") { fake.destroyCalls.get() == 1 }
         } finally {
             release.countDown()
             h.client.stop()
@@ -116,7 +134,7 @@ class UniffiPodCoreClientDownloadProgressTest {
     }
 
     @Test
-    fun cancelCallsFfiHandleAndAwaitResultThrowsCancelledThenGateIsReusable() = runBlocking {
+    fun cancelCallsFfiHandleAndAwaitResultThrowsCancelledThenNextDownloadWorks() = runBlocking {
         val h = ClientHarness(prefs = MemoryCorePrefs(serverBaseUrl = "https://pod.example.com"))
         val fileId = "c".repeat(32)
         val dest = "/tmp/new-cancel"
@@ -139,17 +157,21 @@ class UniffiPodCoreClientDownloadProgressTest {
             assertEquals(2, fake.cancelCalls.get())
             assertEquals(CoreFailure.Cancelled, failureOf { download.awaitResult() })
             awaitUntil(description = "FFI handle destroyed after cancel") { fake.destroyCalls.get() == 1 }
+            assertEquals(0, fake.ackCalls.get(), "取消不 ack")
             assertTrue(h.client.sessionState.value is SessionState.Authenticated)
             assertTrue(h.prefs.autoLoginAllowed)
             download.cancel() // 收口后再调无副作用
             assertEquals(2, fake.cancelCalls.get())
-            // 取消后 downloadGate 已释放：下一个下载可立即开始并成功。
+            // 无 Kotlin 全局 gate：下一个下载立即可开始；取消只移除本订阅。
             val second = FakeFfiAttachmentDownloadHandle("d".repeat(32), "/tmp/new-after-cancel")
             second.defaultResult = 7u
             h.handle.attachmentStartHandler = { _, _ -> second }
             val next = h.client.startAttachmentDownload("d".repeat(32), "/tmp/new-after-cancel")
             assertEquals(7L, next.awaitResult())
+            next.ackProcessed()
             assertEquals(2, h.handle.attachmentStartCalls.size)
+            assertEquals(1, second.ackCalls.get())
+            awaitUntil(description = "next destroyed after ack") { second.destroyCalls.get() == 1 }
         } finally {
             release.countDown()
             h.client.stop()
@@ -158,7 +180,7 @@ class UniffiPodCoreClientDownloadProgressTest {
     }
 
     @Test
-    fun queuedHandleWaitsForDownloadGateAndCancelSkipsFfiStart() = runBlocking {
+    fun noKotlinDownloadGateStartsBothSubscriptionsImmediatelyAndCancelCancelsOnlyItsHandle() = runBlocking {
         val h = ClientHarness(prefs = MemoryCorePrefs(serverBaseUrl = "https://pod.example.com"))
         val fileA = "a".repeat(32)
         val fileB = "b".repeat(32)
@@ -168,34 +190,87 @@ class UniffiPodCoreClientDownloadProgressTest {
             if (!release.await(8, TimeUnit.SECONDS)) throw AssertionError("test latch not released")
             10u
         }
-        val starts = java.util.concurrent.CopyOnWriteArrayList<Pair<String, String>>()
-        h.handle.attachmentStartHandler = { f, d ->
-            starts += f to d
-            first
+        val secondCancelled = CountDownLatch(1)
+        val second = FakeFfiAttachmentDownloadHandle(fileB, "/tmp/new-queue-b")
+        second.cancelHandler = { secondCancelled.countDown() }
+        second.waitResultHandler = {
+            if (!secondCancelled.await(8, TimeUnit.SECONDS)) throw AssertionError("second 未 cancel")
+            throw FfiException.Cancelled()
+        }
+        val starts = java.util.concurrent.CopyOnWriteArrayList<FfiDownloadStartCall>()
+        h.handle.attachmentStartWithClassHandler = { f, d, cls, org ->
+            starts += FfiDownloadStartCall(f, d, cls, org)
+            if (f == fileA) first else second
         }
         try {
             h.start()
             authenticate(h)
-            val a = h.client.startAttachmentDownload(fileA, "/tmp/new-queue-a")
+            val a = h.client.startAttachmentDownload(fileA, "/tmp/new-queue-a", AttachmentDownloadClass.CHAT_ATTACH, AttachmentDownloadOrigin.EXPLICIT)
             assertTrue(first.waitResultEntered.await(3, TimeUnit.SECONDS))
-            val b = h.client.startAttachmentDownload(fileB, "/tmp/new-queue-b")
-            delay(30)
-            assertEquals(1, starts.size, "第二个下载应在 downloadGate 排队")
+            // 删除 Kotlin downloadGate：第二个 start 立即进入 FFI scheduler（不等 a 完成）；
+            // 排队/并发由 core 负责。
+            val b = h.client.startAttachmentDownload(fileB, "/tmp/new-queue-b", AttachmentDownloadClass.CHAT_ATTACH, AttachmentDownloadOrigin.EXPLICIT)
+            awaitUntil(description = "both subscriptions reached FFI start without Kotlin gate") { starts.size == 2 }
+            assertEquals(2, starts.size, "两个订阅都必须立即交给 FFI scheduler，不再被 Kotlin gate 串行")
+            assertEquals(2, h.handle.attachmentStartClassCalls.size)
             b.cancel()
             val bFailure = withTimeout(1_000L) { failureOf { b.awaitResult() } }
             assertEquals(CoreFailure.Cancelled, bFailure)
-            assertEquals(1, starts.size, "排队中取消不得调用 startAttachmentDownloadToPath")
+            assertEquals(1, second.cancelCalls.get(), "取消只转发到本订阅的 FFI handle")
+            assertEquals(0, first.cancelCalls.get(), "另一个订阅仍存活")
             release.countDown()
             assertEquals(10L, a.awaitResult())
-            awaitUntil(description = "gate released and queue usable") { h.handle.attachmentStartCalls.size == 1 }
-            val third = FakeFfiAttachmentDownloadHandle("e".repeat(32), "/tmp/new-queue-c")
-            third.defaultResult = 3u
-            h.handle.attachmentStartHandler = { _, _ -> third }
-            val c = h.client.startAttachmentDownload("e".repeat(32), "/tmp/new-queue-c")
-            assertEquals(3L, c.awaitResult())
-            assertEquals(2, h.handle.attachmentStartCalls.size)
+            a.ackProcessed()
+            assertEquals(1, first.ackCalls.get())
+            assertEquals(0, second.ackCalls.get(), "取消订阅不 ack")
         } finally {
             release.countDown()
+            secondCancelled.countDown()
+            h.client.stop()
+            h.close()
+        }
+    }
+
+    @Test
+    fun startAttachmentDownloadForwardsInteractiveAutoPrefetchAndExplicitToFfi16() = runBlocking {
+        val h = ClientHarness(prefs = MemoryCorePrefs(serverBaseUrl = "https://pod.example.com"))
+        val autoFile = "e".repeat(32)
+        val autoHandle = FakeFfiAttachmentDownloadHandle(autoFile, "/tmp/new-auto-origin")
+        autoHandle.defaultResult = 11u
+        h.handle.attachmentStartWithClassHandler = { _, _, _, _ -> autoHandle }
+        try {
+            h.start()
+            authenticate(h)
+            val auto = h.client.startAttachmentDownload(
+                autoFile,
+                "/tmp/new-auto-origin",
+                AttachmentDownloadClass.INTERACTIVE,
+                AttachmentDownloadOrigin.AUTO_PREFETCH,
+            )
+            assertEquals(11L, auto.awaitResult())
+            auto.ackProcessed()
+            val explicitFile = "f".repeat(32)
+            val explicitHandle = FakeFfiAttachmentDownloadHandle(explicitFile, "/tmp/new-explicit-origin")
+            explicitHandle.defaultResult = 12u
+            h.handle.attachmentStartWithClassHandler = { _, _, _, _ -> explicitHandle }
+            val explicit = h.client.startAttachmentDownload(
+                explicitFile,
+                "/tmp/new-explicit-origin",
+                AttachmentDownloadClass.INTERACTIVE,
+                AttachmentDownloadOrigin.EXPLICIT,
+            )
+            assertEquals(12L, explicit.awaitResult())
+            explicit.ackProcessed()
+            assertEquals(2, h.handle.attachmentStartClassCalls.size)
+            assertEquals(
+                FfiDownloadStartCall(autoFile, "/tmp/new-auto-origin", FfiDownloadClass.INTERACTIVE, FfiDownloadOrigin.AUTO_PREFETCH),
+                h.handle.attachmentStartClassCalls[0],
+            )
+            assertEquals(
+                FfiDownloadStartCall(explicitFile, "/tmp/new-explicit-origin", FfiDownloadClass.INTERACTIVE, FfiDownloadOrigin.EXPLICIT),
+                h.handle.attachmentStartClassCalls[1],
+            )
+        } finally {
             h.client.stop()
             h.close()
         }
@@ -252,6 +327,8 @@ class UniffiPodCoreClientDownloadProgressTest {
             }
             release.countDown()
             assertEquals(4321L, download.awaitResult())
+            download.ackProcessed()
+            awaitUntil(description = "hung handle destroyed after ack") { fake.destroyCalls.get() == 1 }
         } finally {
             release.countDown()
             h.client.stop()
@@ -380,7 +457,7 @@ class UniffiPodCoreClientDownloadProgressTest {
     }
 
     @Test
-    fun queuedHandleOfOldEpochIsCancelledWithoutStartingFfiAfterRelogin() = runBlocking {
+    fun oldEpochSubscriptionsAreCancelledByLogoutAndDoNotAck() = runBlocking {
         val h = ClientHarness(prefs = MemoryCorePrefs(serverBaseUrl = "https://pod.example.com"))
         val first = FakeFfiAttachmentDownloadHandle("a".repeat(32), "/tmp/new-queue-epoch-a")
         val release = CountDownLatch(1)
@@ -399,13 +476,15 @@ class UniffiPodCoreClientDownloadProgressTest {
             val a = h.client.startAttachmentDownload("a".repeat(32), "/tmp/new-queue-epoch-a")
             assertTrue(first.waitResultEntered.await(3, TimeUnit.SECONDS))
             val b = h.client.startAttachmentDownload("f".repeat(32), "/tmp/new-queue-epoch-b")
-            assertEquals(1, starts.size)
+            awaitUntil(description = "both old-epoch subscriptions reached FFI start") { starts.size == 2 }
+            assertEquals(2, starts.size, "无 Kotlin gate：两个订阅都已向旧 epoch FFI 登记")
             h.client.logout()
             awaitUntil(description = "logged out") { h.client.sessionState.value is SessionState.LoggedOut }
             release.countDown()
             assertEquals(CoreFailure.Cancelled, failureOf { a.awaitResult() })
             assertEquals(CoreFailure.Cancelled, failureOf { b.awaitResult() })
-            assertEquals(1, starts.size, "旧代次排队任务不得再调 FFI start")
+            assertEquals(2, starts.size, "两个旧代次订阅均被 logout/dispose 收口")
+            assertTrue(first.ackCalls.get() == 0, "stale/cancel 不 ack")
         } finally {
             release.countDown()
             h.client.stop()
@@ -430,7 +509,9 @@ class UniffiPodCoreClientDownloadProgressTest {
             val fake = FakeFfiAttachmentDownloadHandle("e".repeat(32), "/tmp/new-only")
             fake.defaultResult = 6u
             h.handle.attachmentStartHandler = { _, _ -> fake }
-            assertEquals(6L, h.client.startAttachmentDownload("e".repeat(32), "/tmp/new-only").awaitResult())
+            val only = h.client.startAttachmentDownload("e".repeat(32), "/tmp/new-only")
+            assertEquals(6L, only.awaitResult())
+            only.ackProcessed()
             assertEquals(
                 listOf("f".repeat(32) to "/tmp/legacy-via-handle", "e".repeat(32) to "/tmp/new-only"),
                 h.handle.attachmentStartCalls,

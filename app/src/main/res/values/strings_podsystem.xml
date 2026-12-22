@@ -72,7 +72,4 @@
     <string name="pod_system_notice_expired">该设备请求已过期，无法再批准或拒绝。</string>
     <string name="pod_system_notice_history_cleared">已清空 %1$d 条本机记录，待批准请求已保留。</string>
 
-    <!-- 本地通知：复用既有渠道/tag/深链 extra（conversationId = pod_system），标题固定「Pod系统」 -->
-    <string name="notification_pod_system_title">Pod系统</string>
-    <string name="notification_pod_system_request_body">有新设备请求待批准，请核对指纹</string>
 </resources>

@@ -5,14 +5,22 @@ import com.pod.core.FfiException
 import com.pod.core.FfiLoginResult
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -115,6 +123,8 @@ class UniffiPodCoreClientLifecycleCouplingTest {
             h.handle.attachmentStartHandler = { _, _ -> next }
             val second = h.client.startAttachmentDownload("b".repeat(32), "/tmp/lifecycle-l2-next")
             assertEquals(7L, second.awaitResult())
+            second.ackProcessed()
+            awaitUntil(description = "next destroyed after ack") { next.destroyCalls.get() == 1 }
         } finally {
             cancel.countDown()
             h.client.stop()
@@ -160,6 +170,7 @@ class UniffiPodCoreClientLifecycleCouplingTest {
             logoutAndRelogin.await()
             try {
                 download.awaitResult()
+                download.ackProcessed()
             } catch (_: CoreException) {
                 // 结果可能因并发登出/重登而 Cancelled；此测试只断言 start 临界区，不固定最终结果。
             }
@@ -229,6 +240,51 @@ class UniffiPodCoreClientLifecycleCouplingTest {
             }
         } finally {
             h.handle.pollEventsFailure = null
+            h.client.stop()
+            h.close()
+        }
+    }
+
+    @Test
+    fun startImmediatelyAfterPumpSelfStopRebuildsPump() = runBlocking {
+        // inline dispatcher：dispatch 直接在当前线程 run（不是 Unconfined 的 event-loop 排队）。
+        // CoreEvent.Shutdown 的 emit 在旧泵仍持 ffiGate 时同步进入 collector；它调 start() 挂到
+        // ffiGate，Mutex.unlock 恢复等待者时也走 inline dispatch，因而确定地在旧泵继续到
+        // “if (outcome.exit) return@launch” 之前把新 core 设置好并调用 startPumpLocked。
+        val inlineDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                block.run()
+            }
+        }
+        val h = ClientHarness(
+            prefs = MemoryCorePrefs(serverBaseUrl = "https://pod.example.com"),
+            dispatcher = inlineDispatcher,
+        )
+        val hookScope = CoroutineScope(SupervisorJob() + inlineDispatcher)
+        val restarted = AtomicBoolean(false)
+        val restartFinished = AtomicBoolean(false)
+        try {
+            h.start()
+            val hook = hookScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                h.client.events.collect { event ->
+                    if (event is CoreEvent.Shutdown && restarted.compareAndSet(false, true)) {
+                        h.client.start()
+                        restartFinished.set(true)
+                    }
+                }
+            }
+            h.handle.enqueue(FfiEvent.Shutdown)
+            h.client.wakeEventPump()
+            awaitUntil(description = "shutdown-triggered start returns") { restartFinished.get() }
+            h.log.clear()
+            h.handle.enqueue(FfiEvent.ConversationsChanged(count = 42L))
+            awaitUntil(description = "new core has a working event pump") {
+                h.log.countOf<CoreEvent.ConversationsChanged>() == 1
+            }
+            assertTrue(h.handle.running, "restarted core must be running")
+            hook.cancel()
+        } finally {
+            hookScope.cancel()
             h.client.stop()
             h.close()
         }

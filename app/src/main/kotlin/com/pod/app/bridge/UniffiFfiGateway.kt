@@ -1,22 +1,37 @@
 package com.pod.app.bridge
 
+import com.pod.core.FfiAccountInfo
 import com.pod.core.FfiAgentSummary
 import com.pod.core.FfiAttachmentDownload
+import com.pod.core.FfiAttachmentCleanupPreview
+import com.pod.core.FfiAttachmentCleanupResult
+import com.pod.core.FfiAttachmentLimits
 import com.pod.core.FfiAttachmentProgress
+import com.pod.core.FfiAttachmentUploadRequest
+import com.pod.core.FfiAttachmentUploadView
+import com.pod.core.FfiAttachmentUsage
 import com.pod.core.FfiAuthSession
 import com.pod.core.FfiConversationSummary
 import com.pod.core.FfiCore
 import com.pod.core.FfiCoreConfig
 import com.pod.core.FfiDeviceInfo
+import com.pod.core.FfiDownloadClass
+import com.pod.core.FfiDownloadOrigin
 import com.pod.core.FfiEvent
+import com.pod.core.FfiGroupSettings
+import com.pod.core.FfiGroupSettingsPatch
 import com.pod.core.FfiKeyStore
 import com.pod.core.FfiLoginResult
 import com.pod.core.FfiMessage
+import com.pod.core.FfiMessageContextWindow
 import com.pod.core.FfiMessagePage
 import com.pod.core.FfiMoment
 import com.pod.core.FfiMomentPage
 import com.pod.core.FfiNewDeviceEnrollment
+import com.pod.core.FfiOlderHistoryOutcome
 import com.pod.core.FfiPendingRequest
+import com.pod.core.FfiPendingWarm
+import com.pod.core.FfiWarmStartOutcome
 import com.pod.core.FfiSecretStore
 import com.pod.core.FfiStoredIdentity
 
@@ -85,6 +100,9 @@ internal class UniffiFfiCoreHandle(
     override fun renameDevice(deviceId: String, name: String): FfiDeviceInfo =
         core.renameDevice(deviceId, name)
 
+    override fun updateProfile(nickname: String?, avatar: String?): FfiAccountInfo =
+        core.updateProfile(nickname, avatar)
+
     override fun beginDeviceEnrollment(
         accountId: String,
         password: String,
@@ -113,6 +131,24 @@ internal class UniffiFfiCoreHandle(
 
     override fun unhideConversation(conversationId: String) = core.unhideConversation(conversationId)
 
+    override fun setConversationPinned(conversationId: String, pinned: Boolean, atMs: Long) =
+        core.setConversationPinned(conversationId, pinned, atMs)
+
+    override fun setConversationMuted(conversationId: String, muted: Boolean) =
+        core.setConversationMuted(conversationId, muted)
+
+    override fun readMessageContext(
+        conversationId: String,
+        targetMessageId: String,
+        targetSeq: Long,
+        limit: UInt,
+    ): FfiMessageContextWindow = core.readMessageContext(
+        conversationId,
+        targetMessageId,
+        targetSeq,
+        limit,
+    )
+
     override fun clearConversationMessages(conversationId: String): UInt =
         core.clearConversationMessages(conversationId)
 
@@ -126,6 +162,17 @@ internal class UniffiFfiCoreHandle(
         beforeSeq: Long,
         limit: UInt,
     ): FfiMessagePage = core.messagesBefore(conversationId, beforeSeq, limit)
+
+    override fun pendingWarmStarts(): List<FfiPendingWarm> = core.pendingWarmStarts()
+
+    override fun warmStartConversation(conversationId: String): FfiWarmStartOutcome =
+        core.warmStartConversation(conversationId)
+
+    override fun loadOlderMessages(
+        conversationId: String,
+        beforeSeq: Long,
+        limit: UInt,
+    ): FfiOlderHistoryOutcome = core.loadOlderMessages(conversationId, beforeSeq, limit)
 
     override fun sendText(
         conversationId: String,
@@ -149,6 +196,74 @@ internal class UniffiFfiCoreHandle(
     ): FfiAttachmentDownloadHandle =
         UniffiFfiAttachmentDownloadHandle(core.startAttachmentDownloadToPath(fileId, destPath))
 
+    override fun startAttachmentDownloadWithClass(
+        fileId: String,
+        destPath: String,
+        downloadClass: FfiDownloadClass,
+        downloadOrigin: FfiDownloadOrigin,
+    ): FfiAttachmentDownloadHandle = UniffiFfiAttachmentDownloadHandle(
+        core.startAttachmentDownloadWithClass(fileId, destPath, downloadClass, downloadOrigin),
+    )
+
+    // ---- H1 / FFI17 sync maintenance scheduler ----
+
+    override fun syncSchedulerEnqueueBackfill(conversationId: String, afterSeq: Long, untilSeq: Long) =
+        core.syncSchedulerEnqueueBackfill(conversationId, afterSeq, untilSeq)
+
+    override fun syncSchedulerUpdateWarmCandidates(candidates: List<PendingWarm>) =
+        core.syncSchedulerUpdateWarmCandidates(candidates.map { it.toFfiPendingWarm() })
+
+    override fun syncSchedulerHintWarmStart(conversationId: String, foreground: Boolean) =
+        core.syncSchedulerHintWarmStart(conversationId, foreground)
+
+    override fun syncSchedulerOnTrigger(trigger: SyncSchedulerTrigger) =
+        core.syncSchedulerOnTrigger(trigger.toFfi())
+
+    override fun syncSchedulerNext(nowMs: Long): SyncSchedulerPoll =
+        core.syncSchedulerNext(nowMs.toULong()).toBridge()
+
+    override fun syncSchedulerReportBackfill(
+        jobId: Long,
+        nowMs: Long,
+        result: BackfillResult,
+    ): List<SyncSchedulerEffect> = core.syncSchedulerReportBackfill(
+        jobId.toULong(),
+        nowMs.toULong(),
+        result.toFfiBackfillResult(),
+    ).map { it.toBridge() }
+
+    override fun syncSchedulerReportBackfillError(
+        jobId: Long,
+        nowMs: Long,
+        failure: SyncFailureFacts,
+    ): List<SyncSchedulerEffect> = core.syncSchedulerReportBackfillError(
+        jobId.toULong(),
+        nowMs.toULong(),
+        failure.toFfi(),
+    ).map { it.toBridge() }
+
+    override fun syncSchedulerReportWarm(
+        jobId: Long,
+        nowMs: Long,
+        result: WarmStartOutcome,
+    ): List<SyncSchedulerEffect> = core.syncSchedulerReportWarm(
+        jobId.toULong(),
+        nowMs.toULong(),
+        result.toFfiWarmStartOutcome(),
+    ).map { it.toBridge() }
+
+    override fun syncSchedulerReportWarmError(
+        jobId: Long,
+        nowMs: Long,
+        failure: SyncFailureFacts,
+    ): List<SyncSchedulerEffect> = core.syncSchedulerReportWarmError(
+        jobId.toULong(),
+        nowMs.toULong(),
+        failure.toFfi(),
+    ).map { it.toBridge() }
+
+    override fun syncSchedulerReset() = core.syncSchedulerReset()
+
     override fun backfillConversation(
         conversationId: String,
         afterSeq: Long,
@@ -169,13 +284,40 @@ internal class UniffiFfiCoreHandle(
     override fun createAgent(name: String, visibility: String): FfiAgentSummary =
         core.createAgent(name, visibility)
 
-    override fun updateAgent(agentId: String, name: String?, visibility: String?): FfiAgentSummary =
-        core.updateAgent(agentId, name, visibility)
+    override fun updateAgent(
+        agentId: String,
+        name: String?,
+        avatar: String?,
+        visibility: String?,
+    ): FfiAgentSummary = core.updateAgent(agentId, name, avatar, visibility)
 
     override fun deleteAgent(agentId: String) = core.deleteAgent(agentId)
 
     override fun ensureDmAgentConversation(agentId: String): String =
         core.ensureDmAgentConversation(agentId)
+
+    override fun createGroup(
+        name: String,
+        agentIds: List<String>,
+        settings: FfiGroupSettingsPatch?,
+    ): FfiConversationSummary = core.createGroup(name, agentIds, settings)
+
+    override fun renameGroup(groupId: String, name: String): FfiConversationSummary =
+        core.renameGroup(groupId, name)
+
+    override fun updateGroupSettings(groupId: String, patch: FfiGroupSettingsPatch): FfiGroupSettings =
+        core.updateGroupSettings(groupId, patch)
+
+    override fun addGroupAgent(groupId: String, agentId: String): FfiConversationSummary =
+        core.addGroupAgent(groupId, agentId)
+
+    override fun removeGroupMember(
+        groupId: String,
+        memberKind: String,
+        memberId: String,
+    ): FfiConversationSummary = core.removeGroupMember(groupId, memberKind, memberId)
+
+    override fun dissolveGroup(groupId: String) = core.dissolveGroup(groupId)
 
     override fun listMoments(limit: UInt, cursor: String?): FfiMomentPage = core.listMoments(limit, cursor)
 
@@ -185,6 +327,56 @@ internal class UniffiFfiCoreHandle(
         core.updateMoment(momentId, text)
 
     override fun deleteMoment(momentId: String) = core.deleteMoment(momentId)
+
+    override fun startAttachmentUploads(
+        requests: List<FfiAttachmentUploadRequest>,
+    ): List<FfiAttachmentUploadView> = core.startAttachmentUploads(requests)
+
+    override fun cancelAttachmentUpload(uploadId: ULong) = core.cancelAttachmentUpload(uploadId)
+
+    override fun releaseAttachmentUploadDrafts(conversationId: String, uploadIds: List<ULong>) =
+        core.releaseAttachmentUploadDrafts(conversationId, uploadIds)
+
+    override fun retryAttachmentUpload(uploadId: ULong): FfiAttachmentUploadView =
+        core.retryAttachmentUpload(uploadId)
+
+    override fun sendTextWithAttachments(
+        conversationId: String,
+        text: String,
+        clientMsgId: String,
+        replyToMessageId: String?,
+        attachments: List<com.pod.core.FfiAttachmentInfo>,
+    ): FfiMessage = core.sendTextWithAttachments(
+        conversationId,
+        text,
+        clientMsgId,
+        replyToMessageId,
+        attachments,
+    )
+
+    override fun attachmentLimits(): FfiAttachmentLimits = core.attachmentLimits()
+
+    override fun refreshAttachmentLimits(): FfiAttachmentLimits = core.refreshAttachmentLimits()
+
+    override fun attachmentUsage(): FfiAttachmentUsage = core.attachmentUsage()
+
+    override fun refreshAttachmentUsage(): FfiAttachmentUsage = core.refreshAttachmentUsage()
+
+    override fun attachmentCleanupPreview(): FfiAttachmentCleanupPreview = core.attachmentCleanupPreview()
+
+    override fun cleanupAttachments(scope: String): FfiAttachmentCleanupResult =
+        core.cleanupAttachments(scope)
+
+    // ---- H2 / FFI18 NotificationGate ----
+    override fun notificationDispatch(
+        input: NotificationGateInput,
+        host: NotificationGateHost,
+        nowMs: Long,
+    ): NotificationGateAction = core.notificationDispatch(
+        input.toFfi(),
+        host.toFfi(),
+        nowMs.toULong(),
+    ).toBridge()
 
     override fun destroy() = core.destroy()
 }
@@ -198,6 +390,8 @@ internal class UniffiFfiAttachmentDownloadHandle(
     override fun cancel() = handle.cancel()
 
     override fun waitResult(): ULong = handle.waitResult()
+
+    override fun ackProcessed() = handle.ackProcessed()
 
     override fun destroy() = handle.destroy()
 }

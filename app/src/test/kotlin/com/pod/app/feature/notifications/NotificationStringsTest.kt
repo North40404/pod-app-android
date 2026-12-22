@@ -12,28 +12,15 @@ import kotlin.test.assertTrue
 class NotificationStringsTest {
 
     @Test
-    fun `notification copy resources format correctly`() {
-        assertEquals(
-            "[附件] photo.jpg",
-            uiText(R.string.notification_body_attachment_single, "photo.jpg").resolveForTest(),
-        )
-        assertEquals(
-            "[附件] report.pdf 等 2 个文件",
-            uiText(R.string.notification_body_attachment_multiple, "report.pdf", 2).resolveForTest(),
-        )
+    fun `notification host resources format correctly after H2 core copy move`() {
         assertEquals(
             "3 条未读",
             uiText(R.string.notification_unread_count, 3).resolveForTest(),
         )
+        // 消息标题/正文/设备请求文案已归 core NotificationGate；这里只保留 host 展示资源。
         for (id in listOf(
             R.string.notification_channel_name,
             R.string.notification_channel_description,
-            R.string.notification_fallback_title,
-            R.string.notification_sender_fallback_account,
-            R.string.notification_sender_fallback_agent,
-            R.string.notification_sender_fallback_system,
-            R.string.notification_body_empty,
-            R.string.notification_attachment_unnamed,
             R.string.notification_public_title,
             R.string.notification_public_body,
             R.string.notification_test_title,

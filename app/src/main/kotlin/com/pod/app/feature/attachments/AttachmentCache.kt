@@ -1,6 +1,8 @@
 package com.pod.app.feature.attachments
 
 import com.pod.app.bridge.AttachmentDownload
+import com.pod.app.bridge.AttachmentDownloadClass
+import com.pod.app.bridge.AttachmentDownloadOrigin
 import com.pod.app.bridge.AttachmentInfo
 import com.pod.app.bridge.CoreErrorCodes
 import com.pod.app.bridge.CoreException
@@ -159,9 +161,13 @@ class AttachmentCache(
      * 与 [fetch] 一样先校验 `fileId`、确保缓存目录存在；大小校验与失败清理仍由 [AttachmentViewModel]
      * 在 `handle.awaitResult()` 返回后统一处理。
      */
-    suspend fun startDownload(attachment: AttachmentInfo): AttachmentDownload {
+    suspend fun startDownload(
+        attachment: AttachmentInfo,
+        downloadClass: AttachmentDownloadClass = AttachmentDownloadClass.CHAT_ATTACH,
+        origin: AttachmentDownloadOrigin = AttachmentDownloadOrigin.EXPLICIT,
+    ): AttachmentDownload {
         val fileId = attachment.fileId
-        return client.startAttachmentDownload(fileId, preparePath(attachment))
+        return client.startAttachmentDownload(fileId, preparePath(attachment), downloadClass, origin)
     }
 
     /**

@@ -1,6 +1,7 @@
 package com.pod.app.bridge
 
 import com.pod.core.FfiException
+import com.pod.core.FfiGroupSettings
 import com.pod.core.FfiLocalErrorKind
 import com.pod.core.FfiLoginResult
 import com.pod.core.FfiMessagePage
@@ -312,6 +313,34 @@ class FfiMappersTest {
         assertEquals(MemberKind.AGENT, member.kind)
         assertEquals(MemberRole.ADMIN, member.role)
         assertEquals("小助手", member.displayName)
+    }
+
+    @Test
+    fun mapsGroupSettingsJoinedAtAndPatch() {
+        val summary = conversationSummary(
+            conversationId = "g1",
+            conversationType = "group",
+            settings = FfiGroupSettings(
+                userInvitePolicy = "all_members",
+                agentInviteEnabled = false,
+                maxMembers = 50L,
+            ),
+            members = listOf(conversationMember(kind = "agent", id = "a1", role = "member", joinedAt = 1234L)),
+        ).toBridge()
+        assertEquals(ConversationType.GROUP, summary.type)
+        assertEquals(GroupSettings("all_members", false, 50L), summary.settings)
+        assertEquals(1234L, summary.members.single().joinedAt)
+        assertNull(conversationSummary(conversationType = "dm_agent").toBridge().settings)
+
+        val emptyPatch = GroupSettingsPatch().toFfi()
+        assertNull(emptyPatch.userInvitePolicy)
+        assertNull(emptyPatch.agentInviteEnabled)
+        val patch = GroupSettingsPatch(
+            userInvitePolicy = "owner_only",
+            agentInviteEnabled = true,
+        ).toFfi()
+        assertEquals("owner_only", patch.userInvitePolicy)
+        assertEquals(true, patch.agentInviteEnabled)
     }
 
     // ------------------------------------------------------------------

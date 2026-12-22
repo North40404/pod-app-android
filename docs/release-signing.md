@@ -3,9 +3,10 @@
 ## 版本与产物
 
 - `applicationId = com.pod.app`；debug 变体加 `.dev` 后缀，可与正式包并存。
-- `versionName = 1.0.0`，`versionCode = 1`；应用协议 v4，FFI interface 9。
-- release 启用 R8 混淆与资源压缩，NDK ABI 只保留 `arm64-v8a`；`CORE_BACKEND` 在 release 中固定为 `real`。
-- APK 产物位于 `app/build/outputs/apk/`（debug 或 release 子目录）。
+- `versionName = 1.0.0`，`versionCode = 1`；应用协议 **v4**，FFI interface **19**，core 本地 **schema v5**。
+- release 启用 R8 混淆与资源压缩，`abiFilters` 只保留 `arm64-v8a`；`CORE_BACKEND` 在 release 中固定为 `real`。
+- APK 产物位于 `app/build/outputs/apk/`（debug 或 release 子目录）。生成绑定与 `.so` 为构建产物，不随仓库提交。
+- 当前快照的自动测试基线：**117 个测试套件 / 795 条测试 / 0 失败**；发布前重新运行并以实际报告为准。
 
 ## 签名环境变量
 
@@ -23,14 +24,14 @@
 ## 发布步骤
 
 1. 将 keystore 放在仓库外、受访问控制的位置，由发布环境设置上表四个环境变量。
-2. 在干净的发布快照中执行：
+2. 在干净的发布快照中确认 FFI 绑定/原生库与 core 同批，并执行：
 
    ```powershell
    .\gradlew.bat :app:compileDebugKotlin :app:testDebugUnitTest --offline --console=plain
    .\gradlew.bat :app:assembleRelease
    ```
 
-3. 用 Android SDK 的签名校验工具核对 APK（签名方案、证书指纹）；确认包名 `com.pod.app`、versionName 1.0.0、versionCode 1、协议 v4/FFI 9 与 core 快照版本一致。
+3. 用 Android SDK 的签名校验工具核对 APK（签名方案、证书指纹）；确认包名 `com.pod.app`、versionName 1.0.0、versionCode 1、协议 v4 / FFI interface 19，以及 core 本地 schema 与快照版本信息一致。
 4. 记录产物 SHA-256 与体积；在受控发布清单中保存，不把密钥或签名口令写入仓库。
 5. 随 APK 提供 `LICENSE` 与 `THIRD_PARTY_NOTICES.md`（以及上游许可文本）；第三方清单按最终 APK 的实际依赖树重新核对。
 
@@ -42,10 +43,10 @@
 
 ## 发布前检查单
 
-- [ ] `:app:compileDebugKotlin :app:testDebugUnitTest --offline --console=plain` 全绿。
+- [ ] `:app:compileDebugKotlin :app:testDebugUnitTest --offline --console=plain` 全绿（当前基线 117 suites / 795 tests）。
 - [ ] release 使用正式 `applicationId`，未添加验证用后缀，未误用 debug key。
 - [ ] 已设置四项 `POD_RELEASE_*` 签名变量；签名校验通过。
 - [ ] 仓库不含 `*.jks` / `*.keystore` / keystore 属性、口令、真实账号/设备标识或 token。
-- [ ] `rust/core` 快照、jniLibs 原生库与生成 Kotlin 绑定来自同一 core 版本；CORE_REV/版本信息齐全。
+- [ ] `rust/core` 快照、jniLibs 原生库与生成 Kotlin 绑定来自同一 core 版本；CORE_REV/版本信息齐全（协议 v4、FFI interface 19、schema v5）。
 - [ ] 权限只包含网络/网络状态、通知及 API≤28 保存所需项；没有 `usesCleartextTraffic` 例外。
 - [ ] 构建产物附许可证与第三方 notices；按最终依赖树核对 `THIRD_PARTY_NOTICES.md`。

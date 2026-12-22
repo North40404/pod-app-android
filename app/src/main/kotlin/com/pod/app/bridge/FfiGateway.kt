@@ -1,20 +1,35 @@
 package com.pod.app.bridge
 
+import com.pod.core.FfiAccountInfo
 import com.pod.core.FfiAgentSummary
+import com.pod.core.FfiAttachmentCleanupPreview
+import com.pod.core.FfiAttachmentCleanupResult
+import com.pod.core.FfiAttachmentLimits
 import com.pod.core.FfiAttachmentProgress
+import com.pod.core.FfiAttachmentUploadRequest
+import com.pod.core.FfiAttachmentUploadView
+import com.pod.core.FfiAttachmentUsage
 import com.pod.core.FfiAuthSession
 import com.pod.core.FfiConversationSummary
 import com.pod.core.FfiCoreConfig
 import com.pod.core.FfiDeviceInfo
+import com.pod.core.FfiDownloadClass
+import com.pod.core.FfiDownloadOrigin
 import com.pod.core.FfiEvent
+import com.pod.core.FfiGroupSettings
+import com.pod.core.FfiGroupSettingsPatch
 import com.pod.core.FfiKeyStore
 import com.pod.core.FfiLoginResult
 import com.pod.core.FfiMessage
+import com.pod.core.FfiMessageContextWindow
 import com.pod.core.FfiMessagePage
 import com.pod.core.FfiMoment
 import com.pod.core.FfiMomentPage
 import com.pod.core.FfiNewDeviceEnrollment
+import com.pod.core.FfiOlderHistoryOutcome
 import com.pod.core.FfiPendingRequest
+import com.pod.core.FfiPendingWarm
+import com.pod.core.FfiWarmStartOutcome
 import com.pod.core.FfiSecretStore
 import com.pod.core.FfiStoredIdentity
 
@@ -39,8 +54,8 @@ data class BackfillResult(
  *
  * - 生产实现 [UniffiFfiGateway] 直接转发生成的 `com.pod.core.FfiCore`；
  * - 方法名与 `ffi-contract.md` 附录 A 一致；`FfiCoreHandle` 是运行期实例（启动后存在、`destroy` 后失效）；
- * - **所有方法都是同步阻塞的**；调用方（[UniffiPodCoreClient]）在 `ffiGate` + `Dispatchers.Default` 内串行调用，
- *   但 [downloadAttachmentToPath] 例外：走独立 `downloadGate`，**不占 `ffiGate`**（M4 §2.2）；
+ * - 多数方法同步阻塞，调用方（[UniffiPodCoreClient]）在 `ffiGate` + `Dispatchers.Default` 内串行调用；
+ *   下载（FFI16）只在短 `ffiGate` 内 start，`waitResult()` 在独立 IO 线程，**不占 `ffiGate`**（无 Kotlin downloadGate）；
  * - `com.pod.core` 只允许出现在 `bridge/` 与 `platform/`，feature/UI 不得依赖本文件。
  */
 interface FfiGateway {
@@ -77,6 +92,9 @@ interface FfiAttachmentDownloadHandle {
     fun cancel()
 
     fun waitResult(): ULong
+
+    /** FFI16：成功订阅在宿主处理（decode/preview/fanout/保存）完成后 ack，core 才释放 permit。 */
+    fun ackProcessed()
 
     fun destroy()
 }
@@ -135,6 +153,9 @@ interface FfiCoreHandle {
      */
     fun renameDevice(deviceId: String, name: String): FfiDeviceInfo
 
+    /** 更新本人资料（FFI interface 10）；返回服务端回填的账号资料。 */
+    fun updateProfile(nickname: String?, avatar: String?): FfiAccountInfo
+
     fun beginDeviceEnrollment(accountId: String, password: String): FfiNewDeviceEnrollment
 
     fun pollDeviceEnrollment(requestId: String): FfiNewDeviceEnrollment
@@ -156,6 +177,23 @@ interface FfiCoreHandle {
 
     fun unhideConversation(conversationId: String)
 
+    /** FFI19 本地 pin setter（成功 core 发 ConversationPreferenceChanged → ConversationsChanged）。 */
+    fun setConversationPinned(conversationId: String, pinned: Boolean, atMs: Long)
+
+    /** FFI19 本地 mute setter（成功 core 发 ConversationPreferenceChanged → ConversationsChanged）。 */
+    fun setConversationMuted(conversationId: String, muted: Boolean)
+
+    /**
+     * FFI19 **sync** 只读 target context（core 短锁→锁外 before/after 两段网络→短锁 finish）。
+     * Kotlin 调用方不得占 ffiGate；走独立 messageContextGate + IO dispatcher 的无门路径。
+     */
+    fun readMessageContext(
+        conversationId: String,
+        targetMessageId: String,
+        targetSeq: Long,
+        limit: UInt,
+    ): FfiMessageContextWindow
+
     fun clearConversationMessages(conversationId: String): UInt
 
     fun clearAllConversationMessages(): UInt
@@ -163,6 +201,17 @@ interface FfiCoreHandle {
     fun messagesLatest(conversationId: String, limit: UInt): FfiMessagePage
 
     fun messagesBefore(conversationId: String, beforeSeq: Long, limit: UInt): FfiMessagePage
+
+    // ---- Sync window / warm-start（FFI interface 12）----
+
+    /** 读取 core 持久化的待 warm-start 列表（仅 warm_pending；同步、纯本地）。 */
+    fun pendingWarmStarts(): List<FfiPendingWarm>
+
+    /** 对一个 warm_pending 会话做最新窗口回源；结果 stale 时 core 不写窗口。 */
+    fun warmStartConversation(conversationId: String): FfiWarmStartOutcome
+
+    /** 显式远端更早历史回源（GET messages?beforeSeq，不改 recv/synced/read）。 */
+    fun loadOlderMessages(conversationId: String, beforeSeq: Long, limit: UInt): FfiOlderHistoryOutcome
 
     fun sendText(
         conversationId: String,
@@ -196,10 +245,53 @@ interface FfiCoreHandle {
      * 开始一次可取消的附件下载并立即返回句柄（前置校验与 [downloadAttachmentToPath] 相同）。
      *
      * FFI 侧网络/等待不持 `Mutex<Core>`，但 `waitResult()` 会阻塞调用线程；调用方（[UniffiPodCoreClient]）
-     * 必须在独立 IO 线程等待且在 `downloadGate` 内串行（不占 `ffiGate`）。返回的句柄不把 FFI 类型
-     * 暴露给上层（由 [UniffiPodCoreClient] 包装成 bridge 的 `AttachmentDownload`）。
+     * 在独立 IO 线程等待（不再有 Kotlin downloadGate 串行），不占 `ffiGate`。返回的句柄不把 FFI 类型
+     * 暴露给上层（由 [UniffiPodCoreClient] 包装成 bridge 的 `AttachmentDownload`）。旧接口=ChatAttach+Explicit。
      */
     fun startAttachmentDownloadToPath(fileId: String, destPath: String): FfiAttachmentDownloadHandle
+
+    /**
+     * FFI interface 16：带调度类与来源的下载订阅入口。
+     *
+     * 只做 core scheduler 的 subscribe（不等待网络；auto deferred 仍返回句柄）；
+     * 显式队列满/auto deferred 溢出 → `FfiException.Backpressure`。
+     * 旧 [startAttachmentDownloadToPath] 等价于 `CHAT_ATTACH + EXPLICIT`。
+     */
+    fun startAttachmentDownloadWithClass(
+        fileId: String,
+        destPath: String,
+        downloadClass: FfiDownloadClass,
+        downloadOrigin: FfiDownloadOrigin,
+    ): FfiAttachmentDownloadHandle
+
+    // ---- H1 同步维护调度（FFI interface 17）----
+    // 全部 bridge DTO；生成 FfiSync* 类型只在 UniffiFfiGateway 内部转换。
+    fun syncSchedulerEnqueueBackfill(conversationId: String, afterSeq: Long, untilSeq: Long)
+    fun syncSchedulerUpdateWarmCandidates(candidates: List<PendingWarm>)
+    fun syncSchedulerHintWarmStart(conversationId: String, foreground: Boolean)
+    fun syncSchedulerOnTrigger(trigger: SyncSchedulerTrigger)
+    fun syncSchedulerNext(nowMs: Long): SyncSchedulerPoll
+    fun syncSchedulerReportBackfill(
+        jobId: Long,
+        nowMs: Long,
+        result: BackfillResult,
+    ): List<SyncSchedulerEffect>
+    fun syncSchedulerReportBackfillError(
+        jobId: Long,
+        nowMs: Long,
+        failure: SyncFailureFacts,
+    ): List<SyncSchedulerEffect>
+    fun syncSchedulerReportWarm(
+        jobId: Long,
+        nowMs: Long,
+        result: WarmStartOutcome,
+    ): List<SyncSchedulerEffect>
+    fun syncSchedulerReportWarmError(
+        jobId: Long,
+        nowMs: Long,
+        failure: SyncFailureFacts,
+    ): List<SyncSchedulerEffect>
+    fun syncSchedulerReset()
 
     // ---- Backfill（10-Backfill 契约 §4/§5；FFI interface=3）----
     /**
@@ -221,12 +313,29 @@ interface FfiCoreHandle {
 
     fun createAgent(name: String, visibility: String): FfiAgentSummary
 
-    fun updateAgent(agentId: String, name: String?, visibility: String?): FfiAgentSummary
+    fun updateAgent(agentId: String, name: String?, avatar: String?, visibility: String?): FfiAgentSummary
 
     /** 删除联系人（M4 §3.2：仅软删 agent，不 detach、不删本地会话/消息）；成功不发事件。 */
     fun deleteAgent(agentId: String)
 
     fun ensureDmAgentConversation(agentId: String): String
+
+    // ---- 群聊一期（FFI interface 13）----
+    fun createGroup(
+        name: String,
+        agentIds: List<String>,
+        settings: FfiGroupSettingsPatch?,
+    ): FfiConversationSummary
+
+    fun renameGroup(groupId: String, name: String): FfiConversationSummary
+
+    fun updateGroupSettings(groupId: String, patch: FfiGroupSettingsPatch): FfiGroupSettings
+
+    fun addGroupAgent(groupId: String, agentId: String): FfiConversationSummary
+
+    fun removeGroupMember(groupId: String, memberKind: String, memberId: String): FfiConversationSummary
+
+    fun dissolveGroup(groupId: String)
 
     fun listMoments(limit: UInt, cursor: String?): FfiMomentPage
 
@@ -235,6 +344,55 @@ interface FfiCoreHandle {
     fun updateMoment(momentId: String, text: String): FfiMoment
 
     fun deleteMoment(momentId: String)
+
+    // ---- 附件上传（FFI interface 14）；高层的待发区/调度接入由 T6 继续 ----
+    fun startAttachmentUploads(
+        requests: List<FfiAttachmentUploadRequest>,
+    ): List<FfiAttachmentUploadView> =
+        throw UnsupportedOperationException("FFI14 upload bridge not implemented in this gateway")
+
+    fun cancelAttachmentUpload(uploadId: ULong): Unit =
+        throw UnsupportedOperationException("FFI14 upload bridge not implemented in this gateway")
+
+    fun releaseAttachmentUploadDrafts(conversationId: String, uploadIds: List<ULong>): Unit =
+        throw UnsupportedOperationException("FFI14 upload bridge not implemented in this gateway")
+
+    fun retryAttachmentUpload(uploadId: ULong): FfiAttachmentUploadView =
+        throw UnsupportedOperationException("FFI14 upload bridge not implemented in this gateway")
+
+    fun sendTextWithAttachments(
+        conversationId: String,
+        text: String,
+        clientMsgId: String,
+        replyToMessageId: String?,
+        attachments: List<com.pod.core.FfiAttachmentInfo>,
+    ): FfiMessage = throw UnsupportedOperationException("FFI14 upload bridge not implemented in this gateway")
+
+    fun attachmentLimits(): FfiAttachmentLimits =
+        throw UnsupportedOperationException("FFI14 upload bridge not implemented in this gateway")
+
+    fun refreshAttachmentLimits(): FfiAttachmentLimits =
+        throw UnsupportedOperationException("FFI14 upload bridge not implemented in this gateway")
+
+    fun attachmentUsage(): FfiAttachmentUsage =
+        throw UnsupportedOperationException("FFI14 upload bridge not implemented in this gateway")
+
+    fun refreshAttachmentUsage(): FfiAttachmentUsage =
+        throw UnsupportedOperationException("FFI14 upload bridge not implemented in this gateway")
+
+    // ---- 服务器附件清理（FFI interface 15，additive） ----
+    fun attachmentCleanupPreview(): FfiAttachmentCleanupPreview =
+        throw UnsupportedOperationException("FFI15 cleanup bridge not implemented in this gateway")
+
+    fun cleanupAttachments(scope: String): FfiAttachmentCleanupResult =
+        throw UnsupportedOperationException("FFI15 cleanup bridge not implemented in this gateway")
+
+    // ---- H2 / FFI18 NotificationGate ----
+    fun notificationDispatch(
+        input: NotificationGateInput,
+        host: NotificationGateHost,
+        nowMs: Long,
+    ): NotificationGateAction
 
     /** 释放 native 句柄（`FfiCore.destroy()`）；只由 [`UniffiPodCoreClient.stop`] 调用。 */
     fun destroy()

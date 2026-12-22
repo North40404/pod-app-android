@@ -1,7 +1,6 @@
 package com.pod.app.feature.podsystem
 
 import com.pod.app.R
-import com.pod.app.feature.notifications.TestNotificationCopy
 import com.pod.app.ui.text.UiMessage
 import com.pod.app.ui.text.resolveForTest
 import com.pod.app.ui.text.uiText
@@ -23,8 +22,6 @@ class PodSystemCopyTest {
         assertEquals("Pod系统", PodSystemContract.SENDER_NAME)
         assertEquals("Pod系统", uiText(R.string.pod_system_title).resolveForTest())
         assertEquals("Pod系统", uiText(R.string.pod_system_sender).resolveForTest())
-        assertEquals("Pod系统", uiText(R.string.notification_pod_system_title).resolveForTest())
-        assertEquals("Pod系统", TestNotificationCopy.podSystemTitle())
         assertTrue("服务器" !in PodSystemContract.TITLE)
         assertTrue("服务器" !in PodSystemContract.SENDER_NAME)
         assertTrue(" " !in PodSystemContract.TITLE)
@@ -32,14 +29,6 @@ class PodSystemCopyTest {
         assertEquals("暂无系统通知", PodSystemContract.EMPTY_PREVIEW)
         assertEquals("暂无系统通知", uiText(R.string.pod_system_empty_title).resolveForTest())
         assertNull(PodSystemCopy.preview(null, 1_000L))
-        assertEquals(
-            "有新设备请求待批准，请核对指纹",
-            uiText(R.string.notification_pod_system_request_body).resolveForTest(),
-        )
-        assertEquals(
-            "有新设备请求待批准，请核对指纹",
-            TestNotificationCopy.podSystemDeviceRequestBody(),
-        )
     }
 
     @Test

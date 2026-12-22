@@ -3,14 +3,6 @@
     <!-- 本地消息通知（不接 FCM / 推送；仅应用进程存活时由 CoreEvent 触发） -->
     <string name="notification_channel_name">消息通知</string>
     <string name="notification_channel_description">新消息提醒（仅应用进程存活时）</string>
-    <string name="notification_fallback_title">新消息</string>
-    <string name="notification_sender_fallback_account">对方</string>
-    <string name="notification_sender_fallback_agent">Agent</string>
-    <string name="notification_sender_fallback_system">系统</string>
-    <string name="notification_body_empty">收到一条新消息</string>
-    <string name="notification_body_attachment_single">[附件] %1$s</string>
-    <string name="notification_body_attachment_multiple">[附件] %1$s 等 %2$d 个文件</string>
-    <string name="notification_attachment_unnamed">未命名文件</string>
     <string name="notification_unread_count">%1$d 条未读</string>
     <!-- 锁屏公开版本（不暴露消息正文） -->
     <string name="notification_public_title">Pod</string>

@@ -1,6 +1,7 @@
 package com.pod.app.feature.contacts
 
 import com.pod.app.R
+import com.pod.app.bridge.AccountInfo
 import com.pod.app.bridge.AgentSummary
 import com.pod.app.bridge.PodCoreLimits
 import com.pod.app.ui.text.UiMessage
@@ -15,7 +16,11 @@ import com.pod.app.ui.text.uiText
 sealed interface ContactsLoadState {
     data object Loading : ContactsLoadState
 
-    data class Content(val agents: List<AgentSummary>) : ContactsLoadState
+    data class Content(
+        val agents: List<AgentSummary>,
+        /** 联系人页「群聊」栏（来自 conversationsIncludingHidden；含隐藏活跃群）。 */
+        val groups: List<ContactsGroupRow> = emptyList(),
+    ) : ContactsLoadState
 
     data class Error(val message: UiMessage, val retryable: Boolean) : ContactsLoadState
 }
@@ -36,6 +41,10 @@ data class AgentEditorState(
     val mode: AgentEditorMode,
     val agentId: String? = null,
     val name: String = "",
+    /** 编辑草稿头像；null 表示无头像（若 [originalAvatar] 非 null 则是待清空）。 */
+    val avatar: String? = null,
+    /** 打开编辑弹窗时的服务端头像基准，用于判断头像是否被修改/清空。 */
+    val originalAvatar: String? = null,
     val visibility: String = AgentInputRules.PRIVATE_VISIBILITY,
     val nameError: UiMessage? = null,
     val error: UiMessage? = null,
@@ -61,6 +70,8 @@ data class AgentEditorState(
  * @property banner 可关闭的错误横幅（操作失败文案，已按 CoreFailure.code 映射为本地资源文案）。
  */
 data class ContactsUiState(
+    /** 当前登录账号（联系人页置顶「昵称（我）」行；未认证时 null）。 */
+    val currentAccount: AccountInfo? = null,
     val load: ContactsLoadState = ContactsLoadState.Loading,
     val refreshing: Boolean = false,
     val openingAgentId: String? = null,
@@ -69,19 +80,37 @@ data class ContactsUiState(
     val deleting: Boolean = false,
     val notice: UiMessage? = null,
     val banner: UiMessage? = null,
+    /** 「我的 agent (N)」可折叠分区是否展开（默认展开；内存状态，刷新不清）。 */
+    val agentsExpanded: Boolean = true,
+    /** 「群聊 (N)」可折叠分区是否展开（默认展开；内存状态，刷新不清）。 */
+    val groupsExpanded: Boolean = true,
+    /** 正在打开（必要时先 unhide）的群聊 id；防止重复点击迷路。 */
+    val openingGroupId: String? = null,
 ) {
     val agents: List<AgentSummary>
         get() = (load as? ContactsLoadState.Content)?.agents.orEmpty()
 
-    /** 已加载完成且没有任何 agent（渲染空态引导）。 */
+    val groups: List<ContactsGroupRow>
+        get() = (load as? ContactsLoadState.Content)?.groups.orEmpty()
+
+    /** 已加载完成且没有任何 agent 也没有任何群聊（两个分区会各自给空态提示）。 */
     val isEmpty: Boolean
-        get() = load is ContactsLoadState.Content && agents.isEmpty()
+        get() = load is ContactsLoadState.Content && agents.isEmpty() && groups.isEmpty()
 }
 
 /** 联系人页一次性事件（导航由 Route 处理，ViewModel 不持有 NavController）。 */
 sealed interface ContactsEvent {
-    /** 已解析出 `dm_agent` 会话 id（本地已有或新建），交给导航层打开聊天页。 */
-    data class OpenConversation(val conversationId: String) : ContactsEvent
+    /**
+     * 已解析出 `dm_agent` / 群聊会话 id（本地已有或新建），交给导航层打开聊天页。
+     * [titleHint] = 当前联系人 agent name 或群聊行 title（task-104：聊天页首帧预填真名）。
+     */
+    data class OpenConversation(
+        val conversationId: String,
+        val titleHint: String? = null,
+    ) : ContactsEvent
+
+    /** 联系人页群聊行常驻齿轮：直达群聊信息全屏页；导航停留联系人，返回回联系人。 */
+    data class OpenGroupInfo(val conversationId: String) : ContactsEvent
 }
 
 /**
